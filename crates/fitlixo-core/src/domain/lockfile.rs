@@ -46,6 +46,25 @@ pub struct DarnerConfig {
     pub pipeline_workers: Option<u32>,
     pub texture_room_percent: Option<u8>,
     pub use_prebuilt_release: bool,
+    /// The runtime artifact source: `Remote` (the GitHub release) or
+    /// `Local` (the bundled `dist/darner-patched.flx` from the local
+    /// build). Config-as-data: the lockfile field, not an env var.
+    pub runtime_artifact_source: RuntimeArtifactSource,
+}
+
+/// Where the launcher gets the patched Darner runtime from. The
+/// default is `Auto`: prefer the bundled local artifact if it exists,
+/// else download from the remote release. The user can pin it.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum RuntimeArtifactSource {
+    /// Prefer the local `dist/darner-patched.flx` if it exists, else
+    /// download from the remote release.
+    #[default]
+    Auto,
+    /// ALWAYS use the local bundled artifact (the local testing mode).
+    Local,
+    /// ALWAYS download from the GitHub release (the production mode).
+    Remote,
 }
 
 impl Default for DarnerConfig {
@@ -63,6 +82,7 @@ impl Default for DarnerConfig {
             pipeline_workers: None,
             texture_room_percent: None,
             use_prebuilt_release: true,
+            runtime_artifact_source: RuntimeArtifactSource::Auto,
         }
     }
 }

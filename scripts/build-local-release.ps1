@@ -74,13 +74,15 @@ if ($LASTEXITCODE -ne 0) { throw "seal failed" }
 & (Join-Path $root "target\release\fitlixo-studio.exe") --wrap-blob-layer dist\darner-patched.flx certs\fitlixo-master.json certs\keychain.json
 if ($LASTEXITCODE -ne 0) { throw "wrap failed" }
 
-# Step 6: stage the release
+# Step 6: stage the release (the .local cert variants so the launcher
+# NEVER mixes with the CI/CD release chain).
 Write-Host "[6/6] Staging the release..." -ForegroundColor Yellow
+New-Item -Path dist -ItemType Directory -Force | Out-Null
 Copy-Item target\release\fitlixo-studio.exe dist\fitlixo-studio.exe
 Copy-Item scripts\fitlixo-studio.ps1 dist\fitlixo-studio.ps1
 Copy-Item certs\fitlixo-root.cer dist\fitlixo-root.cer -ErrorAction SilentlyContinue
-Copy-Item certs\fitlixo-master.json dist\fitlixo-master.json -ErrorAction SilentlyContinue
-Copy-Item certs\keychain.json dist\keychain.json -ErrorAction SilentlyContinue
+Copy-Item certs\fitlixo-master.json dist\fitlixo-master.local.json
+Copy-Item certs\keychain.json dist\keychain.local.json
 
 Write-Host ""
 Write-Host "=== LOCAL RELEASE READY ===" -ForegroundColor Green

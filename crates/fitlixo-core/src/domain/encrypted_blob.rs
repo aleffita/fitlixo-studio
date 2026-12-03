@@ -510,6 +510,26 @@ pub fn decrypt_blob_with_manifest_json(raw: &[u8], keychain_json: &str) -> Resul
     decrypt_blob_with_chain(raw, RELEASE_MASTER_JSON, &chain)
 }
 
+/// Decrypts an encrypted `.flx` blob using a LOCAL keychain + a LOCAL
+/// master cert (the bundled artifact from the local release build —
+/// NOT the embedded release constants; the local build's keychain was
+/// rotated to a new epoch). The local cert files use the `.local`
+/// suffix to NEVER mix with the CI/CD release chain.
+pub fn decrypt_blob_with_local_chain(
+    raw: &[u8],
+    master_json_path: &Path,
+    keychain_json_path: &Path,
+) -> Result<Vec<u8>, String> {
+    let master_json = std::fs::read_to_string(master_json_path)
+        .map_err(|e| format!("Cannot read local master cert: {e}"))?;
+    let chain: KeyChainManifest = serde_json::from_str(
+        &std::fs::read_to_string(keychain_json_path)
+            .map_err(|e| format!("Cannot read local keychain: {e}"))?,
+    )
+    .map_err(|e| format!("Invalid local keychain JSON: {e}"))?;
+    decrypt_blob_with_chain(raw, &master_json, &chain)
+}
+
 /// Decrypts an encrypted `.flx` source archive blob and unpacks it cleanly into `dest_dir`.
 pub fn extract_encrypted_zip_to_dir(raw_blob: &[u8], dest_dir: &Path) -> Result<usize, String> {
     let zip_bytes = decrypt_blob(raw_blob)?;
@@ -582,7 +602,15 @@ mod tests {
     #[test]
     fn boot_chain_key_rotation_wraps_layers_without_reencrypting_payload() {
         let payload = b"immutable ciphertext payload across key rotations";
-        let mut chain = KeyChainManifest::embedded().unwrap();
+        // The FRESH keychain: the test creates its own (never the
+        // embedded one — the build script's rotation modifies the
+        // keychain.json on disk which changes the include_str! on the
+        // next compile, making the epoch nondeterministic).
+        let mut chain = KeyChainManifest {
+            format: "fitlixo-keychain-v1".to_string(),
+            issuer: "fitlixo-test".to_string(),
+            epochs: Vec::new(),
+        };
         let sealed_v0 = seal_blob_at_epoch(payload, 0, RELEASE_MASTER_JSON, &chain).unwrap();
 
         // Rotate keychain to Epoch 1 and wrap only the key envelope layer onto sealed_v0.

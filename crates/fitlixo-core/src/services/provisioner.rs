@@ -507,15 +507,97 @@ pub fn provision_full_stack(
     if build_from_source {
         provision_source_and_patches(lock, cancel, stage_total, log, on_progress)?;
     } else {
-        let existing_exe = lock
-            .darner
-            .darner_exe_path
-            .clone()
-            .filter(|p| p.exists())
-            .or_else(|| {
-                let candidate = lock.darner.darner_dir.join("darner.exe");
-                candidate.exists().then_some(candidate)
-            });
+        // The runtime artifact source: the lockfile's policy decides.
+        // Auto: prefer the local bundled artifact if it exists, else
+        // download from the remote. Local: ALWAYS the bundled. Remote:
+        // ALWAYS the downloaded.
+        let artifact_source = lock.darner.runtime_artifact_source;
+        // The local bundled artifact lives in `dist/` (the build-local-
+        // release output). The cert files use the `.local` suffix to
+        // NEVER mix with the CI/CD release chain. The `FITLIXO_LOCAL_
+        // RELEASE` env var (dev-only, not CI) switches to Local.
+        let dist_dir = lock
+            .build_cache_dir
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("dist");
+        let local_bundle = dist_dir.join("darner-patched.flx");
+        let local_launcher = dist_dir.join("fitlixo-studio.exe");
+        let local_keychain = dist_dir.join("keychain.local.json");
+        let local_master = dist_dir.join("fitlixo-master.local.json");
+        let env_local = std::env::var("FITLIXO_LOCAL_RELEASE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let use_local = match artifact_source {
+            crate::domain::lockfile::RuntimeArtifactSource::Local => true,
+            crate::domain::lockfile::RuntimeArtifactSource::Remote => false,
+            crate::domain::lockfile::RuntimeArtifactSource::Auto => {
+                local_bundle.exists() || env_local
+            }
+        };
+
+        let existing_exe = if use_local && local_bundle.exists() {
+            // The local bundled artifact: decrypt the darner.exe from
+            // the encrypted blob (the build-local-release output).
+            let dest_dir = lock.darner.darner_dir.clone();
+            let _ = std::fs::create_dir_all(&dest_dir);
+            let dest_exe = dest_dir.join("darner.exe");
+            // The cert files: the .local variants (never the CI ones).
+            let keychain = if local_keychain.exists() {
+                local_keychain.clone()
+            } else {
+                local_launcher
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join("keychain.json")
+            };
+            let master = if local_master.exists() {
+                local_master.clone()
+            } else {
+                local_launcher
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join("fitlixo-master.json")
+            };
+            if keychain.exists() && master.exists() {
+                let bundle_bytes = std::fs::read(&local_bundle)
+                    .map_err(|e| format!("Cannot read local bundle: {e}"))?;
+                match crate::domain::encrypted_blob::decrypt_blob_with_local_chain(
+                    &bundle_bytes,
+                    &master,
+                    &keychain,
+                ) {
+                    Ok(decrypted) => {
+                        let _ = std::fs::write(&dest_exe, &decrypted);
+                        log(format!(
+                            "[+] Local bundled runtime deployed -> {}",
+                            dest_exe.display()
+                        ));
+                        Some(dest_exe.clone())
+                    }
+                    Err(e) => {
+                        log(format!("[!] Local bundle decrypt failed: {e} — falling back to remote."));
+                        None
+                    }
+                }
+            } else {
+                log("[!] Local bundle keychain missing — falling back to remote.".to_string());
+                None
+            }
+        } else {
+            None
+        };
+
+        let existing_exe = existing_exe.or_else(|| {
+            lock.darner
+                .darner_exe_path
+                .clone()
+                .filter(|p| p.exists())
+                .or_else(|| {
+                    let candidate = lock.darner.darner_dir.join("darner.exe");
+                    candidate.exists().then_some(candidate)
+                })
+        });
         if let Some(exe_path) = existing_exe {
             lock.darner.darner_exe_path = Some(exe_path.clone());
             on_progress(ProvisionProgressUpdate {
