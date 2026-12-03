@@ -116,7 +116,10 @@ impl LaunchProfile {
 
     pub fn default_presets() -> BTreeMap<String, Self> {
         let mut map = BTreeMap::new();
-        map.insert("series_x_recommended".to_string(), Self::series_x_recommended());
+        map.insert(
+            "series_x_recommended".to_string(),
+            Self::series_x_recommended(),
+        );
         map.insert("series_x_no_freeze".to_string(), Self::series_x_no_freeze());
         map.insert("series_s_dlss".to_string(), Self::series_s_dlss());
         map
@@ -127,7 +130,10 @@ impl LaunchProfile {
         if self.series_x && matches!(self.scaling_mode, ScalingMode::Dlss(_)) {
             out.push("Series X + -Dlss may render unlit on some translation layers; prefer -Lowest 1080 or Series S for DLSS.");
         }
-        if matches!(self.ray_tracing, RayTracingMode::Software | RayTracingMode::HardwareDxr) {
+        if matches!(
+            self.ray_tracing,
+            RayTracingMode::Software | RayTracingMode::HardwareDxr
+        ) {
             out.push("Ray Tracing increases initial shader translation time significantly.");
         }
         out
@@ -207,7 +213,12 @@ impl LaunchProfile {
             "play".to_string(),
             package_exe.display().to_string(),
             "--console".to_string(),
-            if self.series_x { "series-x" } else { "series-s" }.to_string(),
+            if self.series_x {
+                "series-x"
+            } else {
+                "series-s"
+            }
+            .to_string(),
         ];
         if preload {
             args.push("--preload".to_string());
@@ -220,7 +231,10 @@ impl LaunchProfile {
             env.insert("DARNER_HOME".to_string(), home.display().to_string());
         }
         if !prompts_mode.trim().is_empty() {
-            env.insert("DARNER_PROMPTS".to_string(), prompts_mode.trim().to_string());
+            env.insert(
+                "DARNER_PROMPTS".to_string(),
+                prompts_mode.trim().to_string(),
+            );
         }
         if let Some(workers) = pipeline_workers {
             env.insert("DARNER_PIPELINE_WORKERS".to_string(), workers.to_string());

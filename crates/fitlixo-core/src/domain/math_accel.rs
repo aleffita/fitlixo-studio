@@ -183,8 +183,16 @@ impl Robdd {
     pub fn new() -> Self {
         Self {
             nodes: vec![
-                RobddNode { var: u32::MAX, low: 0, high: 0 },
-                RobddNode { var: u32::MAX, low: 1, high: 1 },
+                RobddNode {
+                    var: u32::MAX,
+                    low: 0,
+                    high: 0,
+                },
+                RobddNode {
+                    var: u32::MAX,
+                    low: 1,
+                    high: 1,
+                },
             ],
             unique_table: HashMap::new(),
             ite_cache: HashMap::new(),
@@ -241,9 +249,21 @@ impl Robdd {
         let vh = self.nodes[h].var;
         let top = vf.min(vg).min(vh);
 
-        let (fl, fh) = if vf == top { (self.nodes[f].low, self.nodes[f].high) } else { (f, f) };
-        let (gl, gh) = if vg == top { (self.nodes[g].low, self.nodes[g].high) } else { (g, g) };
-        let (hl, hh) = if vh == top { (self.nodes[h].low, self.nodes[h].high) } else { (h, h) };
+        let (fl, fh) = if vf == top {
+            (self.nodes[f].low, self.nodes[f].high)
+        } else {
+            (f, f)
+        };
+        let (gl, gh) = if vg == top {
+            (self.nodes[g].low, self.nodes[g].high)
+        } else {
+            (g, g)
+        };
+        let (hl, hh) = if vh == top {
+            (self.nodes[h].low, self.nodes[h].high)
+        } else {
+            (h, h)
+        };
 
         let low = self.ite(fl, gl, hl);
         let high = self.ite(fh, gh, hh);
@@ -359,7 +379,10 @@ mod tests {
         let mut ctrl = LyapunovMemoryController::new();
         for mb in [512, 1024, 2048, 8192, 24_576, 36_000, 65_536] {
             ctrl.update(mb, mb);
-            assert!(ctrl.profile.eff_inv() >= 0, "eff_inv must remain >= 0 at {mb} MB");
+            assert!(
+                ctrl.profile.eff_inv() >= 0,
+                "eff_inv must remain >= 0 at {mb} MB"
+            );
         }
         ctrl.update(4096, 20_000);
         assert_eq!(ctrl.recommended_pipeline_workers(), 2);

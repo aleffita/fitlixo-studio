@@ -51,8 +51,7 @@ pub fn check_for_studio_update(current_version: &str) -> Result<UpdateCheckResul
     let latest_clean = release.tag_name.trim_start_matches('v');
     let cur = Version::parse(current_version.trim_start_matches('v'))
         .map_err(|e| format!("Invalid current semver: {e}"))?;
-    let lat = Version::parse(latest_clean)
-        .map_err(|e| format!("Invalid latest semver: {e}"))?;
+    let lat = Version::parse(latest_clean).map_err(|e| format!("Invalid latest semver: {e}"))?;
 
     Ok(UpdateCheckResult {
         current_version: current_version.to_string(),
@@ -68,7 +67,11 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-pub fn verify_sha256_sums(sums_text: &str, filename: &str, actual_bytes: &[u8]) -> Result<(), String> {
+pub fn verify_sha256_sums(
+    sums_text: &str,
+    filename: &str,
+    actual_bytes: &[u8],
+) -> Result<(), String> {
     let actual_hex = sha256_bytes(actual_bytes);
     for line in sums_text.lines() {
         let mut parts = line.split_whitespace();

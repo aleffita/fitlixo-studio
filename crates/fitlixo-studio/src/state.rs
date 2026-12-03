@@ -80,7 +80,8 @@ impl AppState {
         let exec = OsCommandExecutor;
         let lock_path = FitLixoLockfile::default_path();
         let lockfile = FitLixoLockfile::load_or_default(&lock_path);
-        let darner_cfg_path = F1Settings::darner_settings_path(lockfile.darner.darner_home.as_deref());
+        let darner_cfg_path =
+            F1Settings::darner_settings_path(lockfile.darner.darner_home.as_deref());
         let f1_settings = F1Settings::load_from_file(&darner_cfg_path);
         let bindings_path = KeyBindings::default_path(lockfile.darner.darner_home.as_deref());
         let key_bindings = KeyBindings::load_from_file(&bindings_path);
@@ -116,7 +117,10 @@ impl AppState {
             boot_certified,
             studio_update: None,
             logs: vec![
-                format!("FitLixo Studio v{} ready (Clean-Room Synthwave Edition).", env!("CARGO_PKG_VERSION")),
+                format!(
+                    "FitLixo Studio v{} ready (Clean-Room Synthwave Edition).",
+                    env!("CARGO_PKG_VERSION")
+                ),
                 format!("Lockfile: {}", lock_path.display()),
             ],
             console_open: true,
@@ -155,7 +159,10 @@ impl AppState {
                 .clone()
                 .unwrap_or_else(|| lock.darner.darner_dir.join("darner.exe")),
             RuntimeBackend::XMem => lock.xmem.xmem_dir.join("run.sh"),
-            RuntimeBackend::SourceLayer => lock.source_layer.source_dir.join(&lock.source_layer.runtime_exe_rel),
+            RuntimeBackend::SourceLayer => lock
+                .source_layer
+                .source_dir
+                .join(&lock.source_layer.runtime_exe_rel),
         };
         let manifest_path = PrepManifest::default_path(&FitLixoLockfile::default_home_dir());
         let Some(manifest) = PrepManifest::load(&manifest_path) else {
@@ -171,7 +178,11 @@ impl AppState {
 
     pub fn refresh_local_status(&mut self) {
         let exec = OsCommandExecutor;
-        self.pkg_validation = self.lockfile.package_dir.as_deref().map(validate_package_dir);
+        self.pkg_validation = self
+            .lockfile
+            .package_dir
+            .as_deref()
+            .map(validate_package_dir);
         let darner_exe = self
             .lockfile
             .darner
@@ -192,11 +203,15 @@ impl AppState {
     }
 
     pub fn save_f1_settings(&mut self) {
-        let darner_path = F1Settings::darner_settings_path(self.lockfile.darner.darner_home.as_deref());
+        let darner_path =
+            F1Settings::darner_settings_path(self.lockfile.darner.darner_home.as_deref());
         if let Err(e) = self.f1_settings.save_to_file(&darner_path) {
             self.push_log(format!("[-] Failed to save F1 settings: {e}"));
         } else {
-            self.push_log(format!("[+] Synced F1 settings -> {}", darner_path.display()));
+            self.push_log(format!(
+                "[+] Synced F1 settings -> {}",
+                darner_path.display()
+            ));
         }
     }
 
@@ -242,9 +257,16 @@ impl AppState {
                                 self.lockfile.package_exe_name = exe.clone();
                             }
                             if val.is_valid {
-                                self.push_log(format!("[+] Valid GDK package: {} ({} DLLs)", val.dir.display(), val.dll_count));
+                                self.push_log(format!(
+                                    "[+] Valid GDK package: {} ({} DLLs)",
+                                    val.dir.display(),
+                                    val.dll_count
+                                ));
                             } else {
-                                self.push_log(format!("[!] Incomplete package at {}", val.dir.display()));
+                                self.push_log(format!(
+                                    "[!] Incomplete package at {}",
+                                    val.dir.display()
+                                ));
                             }
                         }
                         FolderTarget::DarnerDir => {
@@ -347,9 +369,15 @@ impl AppState {
                     darner_cfg.pipeline_workers,
                     darner_cfg.texture_room_percent,
                 );
-                let _ = tx.send(BgEvent::Log(format!("[*] Darner: {} {}", exe.display(), args.join(" "))));
+                let _ = tx.send(BgEvent::Log(format!(
+                    "[*] Darner: {} {}",
+                    exe.display(),
+                    args.join(" ")
+                )));
                 if dry_run {
-                    let _ = tx.send(BgEvent::TaskFinished("[+] Darner dry-run complete.".to_string()));
+                    let _ = tx.send(BgEvent::TaskFinished(
+                        "[+] Darner dry-run complete.".to_string(),
+                    ));
                     return;
                 }
                 let mut cmd = Command::new(&exe);
@@ -365,12 +393,16 @@ impl AppState {
                         )));
                     }
                     Err(e) => {
-                        let _ = tx.send(BgEvent::TaskFinished(format!("[-] Failed to launch Darner: {e}")));
+                        let _ = tx.send(BgEvent::TaskFinished(format!(
+                            "[-] Failed to launch Darner: {e}"
+                        )));
                     }
                 }
             }
             RuntimeBackend::XMem => {
-                let _ = tx.send(BgEvent::TaskFinished("[*] XMem targets Linux/Proton (./run.sh play).".to_string()));
+                let _ = tx.send(BgEvent::TaskFinished(
+                    "[*] XMem targets Linux/Proton (./run.sh play).".to_string(),
+                ));
             }
             RuntimeBackend::SourceLayer => {
                 let play_script = src_cfg.source_dir.join(&src_cfg.play_script_rel);
@@ -381,11 +413,19 @@ impl AppState {
                 let line = p.build_powershell_command(&play_script, &pkg_exe, skip_precompile);
                 let _ = tx.send(BgEvent::Log(format!("[*] SourceLayer: {line}")));
                 if dry_run {
-                    let _ = tx.send(BgEvent::TaskFinished("[+] SourceLayer dry-run complete.".to_string()));
+                    let _ = tx.send(BgEvent::TaskFinished(
+                        "[+] SourceLayer dry-run complete.".to_string(),
+                    ));
                     return;
                 }
                 match Command::new("powershell")
-                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &line])
+                    .args([
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        &line,
+                    ])
                     .current_dir(&src_cfg.source_dir)
                     .output()
                 {
@@ -396,7 +436,9 @@ impl AppState {
                         )));
                     }
                     Err(e) => {
-                        let _ = tx.send(BgEvent::TaskFinished(format!("[-] Failed to launch SourceLayer: {e}")));
+                        let _ = tx.send(BgEvent::TaskFinished(format!(
+                            "[-] Failed to launch SourceLayer: {e}"
+                        )));
                     }
                 }
             }
@@ -424,7 +466,9 @@ impl AppState {
                 .join(&self.lockfile.source_layer.runtime_exe_rel),
         };
         let hash = Self::profile_robdd_hash(&self.lockfile);
-        if let Some(manifest) = PrepManifest::certify(self.lockfile.active_runtime, &rt_exe, &pkg_exe, hash) {
+        if let Some(manifest) =
+            PrepManifest::certify(self.lockfile.active_runtime, &rt_exe, &pkg_exe, hash)
+        {
             let path = PrepManifest::default_path(&FitLixoLockfile::default_home_dir());
             if manifest.save(&path).is_ok() {
                 self.boot_certified = true;
@@ -480,13 +524,17 @@ impl AppState {
         let dest = self.lockfile.darner.darner_dir.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(BgEvent::Log("[*] Downloading latest Darner release from GitHub...".to_string()));
+            let _ = tx.send(BgEvent::Log(
+                "[*] Downloading latest Darner release from GitHub...".to_string(),
+            ));
             match darner_service::download_darner_exe(&dest) {
                 Ok((_, tag)) => {
                     let _ = tx.send(BgEvent::DarnerVersion(tag));
                 }
                 Err(e) => {
-                    let _ = tx.send(BgEvent::TaskFinished(format!("[-] Darner download failed: {e}")));
+                    let _ = tx.send(BgEvent::TaskFinished(format!(
+                        "[-] Darner download failed: {e}"
+                    )));
                 }
             }
         });

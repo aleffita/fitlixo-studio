@@ -25,12 +25,15 @@ jobs:
           Copy-Item certs\fitlixo-root.cer dist\fitlixo-root.cer
           Copy-Item certs\fitlixo-master.json dist\fitlixo-master.json
       - name: Sign Artifacts with fitlixo PKI
-        if: env.FITLIXO_SIGN_CERT_B64 != ''
         env:
           FITLIXO_SIGN_CERT_B64: ${{ secrets.FITLIXO_SIGN_CERT_B64 }}
           FITLIXO_SIGN_CERT_PASSWORD: ${{ secrets.FITLIXO_SIGN_CERT_PASSWORD }}
         shell: pwsh
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:FITLIXO_SIGN_CERT_B64)) {
+            Write-Warning "FITLIXO_SIGN_CERT_B64 secret not set; skipping Authenticode signing."
+            exit 0
+          }
           $pfx = Join-Path $env:RUNNER_TEMP "fitlixo-codesign.pfx"
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:FITLIXO_SIGN_CERT_B64))
           .\scripts\pki\Sign-ReleaseArtifacts.ps1 -Files @("dist\fitlixo-studio.exe", "dist\fitlixo-studio.ps1") -PfxPath $pfx -Password $env:FITLIXO_SIGN_CERT_PASSWORD

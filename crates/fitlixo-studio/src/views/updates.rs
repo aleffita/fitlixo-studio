@@ -18,7 +18,10 @@ pub fn render_updates<T: 'static>(
 ) -> impl IntoElement {
     let studio_status = match &state.studio_update {
         Some(Ok(res)) if res.update_available => {
-            format!("Update available: v{} -> v{}", res.current_version, res.latest_version)
+            format!(
+                "Update available: v{} -> v{}",
+                res.current_version, res.latest_version
+            )
         }
         Some(Ok(res)) => format!("Up to date (v{})", res.current_version),
         Some(Err(e)) => format!("Check failed: {e}"),
@@ -31,8 +34,22 @@ pub fn render_updates<T: 'static>(
         .gap_4()
         .child(
             components::card()
-                .child(div().text_sm().font_weight(gpui::FontWeight::BOLD).text_color(theme::accent_cyan()).child("1. Darner (tyr0nsur/Darner)"))
-                .child(div().text_xs().text_color(theme::text_muted()).child(format!("Installed Tag: {}", state.lockfile.darner.release_tag)))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::accent_cyan())
+                        .child("1. Darner (tyr0nsur/Darner)"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(format!(
+                            "Installed Tag: {}",
+                            state.lockfile.darner.release_tag
+                        )),
+                )
                 .child(
                     components::primary_button("upd-darner", "Download Latest darner.exe")
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -43,29 +60,55 @@ pub fn render_updates<T: 'static>(
         )
         .child(
             components::card()
-                .child(div().text_sm().font_weight(gpui::FontWeight::BOLD).text_color(theme::accent_magenta()).child("2. SourceLayer Git Repository"))
-                .child(div().text_xs().text_color(theme::text_muted()).child(format!(
-                    "HEAD: {}  |  Branch: {}  |  Behind: {}",
-                    state.source_repo.head_short, state.source_repo.branch, state.source_repo.commits_behind
-                )))
                 .child(
-                    components::secondary_button("upd-fetch", "Fetch Upstream")
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::accent_magenta())
+                        .child("2. SourceLayer Git Repository"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(format!(
+                            "HEAD: {}  |  Branch: {}  |  Behind: {}",
+                            state.source_repo.head_short,
+                            state.source_repo.branch,
+                            state.source_repo.commits_behind
+                        )),
+                )
+                .child(
+                    components::secondary_button("upd-fetch", "Fetch Upstream").on_click(
+                        cx.listener(move |this, _, _, cx| {
                             on_action(this, UpdatesAction::FetchSourceLayer);
                             cx.notify();
-                        })),
+                        }),
+                    ),
                 ),
         )
         .child(
             components::card()
-                .child(div().text_sm().font_weight(gpui::FontWeight::BOLD).text_color(theme::accent_gold()).child("3. FitLixo Studio & fitlixo PKI"))
-                .child(div().text_xs().text_color(theme::text_primary()).child(studio_status))
                 .child(
-                    components::secondary_button("upd-self", "Check GitHub Releases")
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::accent_gold())
+                        .child("3. FitLixo Studio & fitlixo PKI"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_primary())
+                        .child(studio_status),
+                )
+                .child(
+                    components::secondary_button("upd-self", "Check GitHub Releases").on_click(
+                        cx.listener(move |this, _, _, cx| {
                             on_action(this, UpdatesAction::CheckStudioUpdate);
                             cx.notify();
-                        })),
+                        }),
+                    ),
                 ),
         )
 }

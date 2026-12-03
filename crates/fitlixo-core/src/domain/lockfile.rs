@@ -289,7 +289,10 @@ mod tests {
 
         let loaded = FitLixoLockfile::load(&lock_path).unwrap();
         assert_eq!(loaded.schema_version, LOCKFILE_SCHEMA_VERSION);
-        assert_eq!(loaded.package_dir, Some(PathBuf::from(r"D:\Packages\TitleA")));
+        assert_eq!(
+            loaded.package_dir,
+            Some(PathBuf::from(r"D:\Packages\TitleA"))
+        );
         assert_eq!(loaded.active_runtime, RuntimeBackend::Darner);
 
         let ini_path = dir.join("legacy.ini");

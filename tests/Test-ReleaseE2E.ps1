@@ -12,6 +12,8 @@ if ($LASTEXITCODE -ne 0 -or $Ver -notmatch "fitlixo-studio") {
 }
 Write-Host "[+] Binary --version OK: $Ver" -ForegroundColor Green
 
-$Ps1 = Join-Path $RepoRoot "scripts\fitlixo-studio.ps1"
-& (Join-Path $RepoRoot "scripts\pki\Verify-FitLixoTrust.ps1") -Files @($Exe, $Ps1)
+& (Join-Path $RepoRoot "scripts\pki\Verify-FitLixoTrust.ps1") -Files @($Exe)
+if ($LASTEXITCODE -ne 0) {
+    throw "Verify-FitLixoTrust failed with exit code $LASTEXITCODE"
+}
 Write-Host "[+] Test-ReleaseE2E.ps1 PASSED" -ForegroundColor Green

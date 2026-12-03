@@ -15,11 +15,16 @@ pub struct CudaUmaReport {
 /// Probes host NVIDIA CUDA driver (`nvcuda.dll` / `libcuda.so.1`) and `nvidia-smi`
 /// to assess Unified Virtual Addressing (UVA) & External Memory Interop readiness
 /// without requiring kernel/driver patches.
-pub fn probe_cuda_uma(exec: &dyn CommandExecutor, avail_phys_mb: u64, avail_commit_mb: u64) -> CudaUmaReport {
+pub fn probe_cuda_uma(
+    exec: &dyn CommandExecutor,
+    avail_phys_mb: u64,
+    avail_commit_mb: u64,
+) -> CudaUmaReport {
     #[cfg(target_os = "windows")]
     let cuda_driver_present = std::path::Path::new(r"C:\Windows\System32\nvcuda.dll").exists();
     #[cfg(not(target_os = "windows"))]
-    let cuda_driver_present = std::path::Path::new("/usr/lib/x86_64-linux-gnu/libcuda.so.1").exists()
+    let cuda_driver_present = std::path::Path::new("/usr/lib/x86_64-linux-gnu/libcuda.so.1")
+        .exists()
         || std::path::Path::new("/usr/lib/libcuda.so.1").exists();
 
     let mut gpu_name = "Unknown / Non-NVIDIA".to_string();

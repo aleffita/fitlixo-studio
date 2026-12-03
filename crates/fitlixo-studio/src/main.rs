@@ -56,7 +56,8 @@ impl FitLixoStudioApp {
             DashAction::SelectRuntime(rt) => {
                 self.state.lockfile.active_runtime = rt;
                 self.state.save_lock();
-                self.state.push_log(format!("[*] Active runtime switched to: {rt:?}"));
+                self.state
+                    .push_log(format!("[*] Active runtime switched to: {rt:?}"));
             }
             DashAction::Launch(dry_run) => self.state.launch_runtime(dry_run),
             DashAction::CertifyBoot => self.state.certify_smart_boot_now(),
@@ -337,13 +338,21 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("fitlixo-studio {} - Synthwave GPUI Launcher", env!("CARGO_PKG_VERSION"));
-        println!("Usage: fitlixo-studio.exe [--version | --help | --check-update | --overlay | --emit-qr-svg <path>]");
+        println!(
+            "fitlixo-studio {} - Synthwave GPUI Launcher",
+            env!("CARGO_PKG_VERSION")
+        );
+        println!(
+            "Usage: fitlixo-studio.exe [--version | --help | --check-update | --overlay | --emit-qr-svg <path>]"
+        );
         return;
     }
     if args.iter().any(|a| a == "--check-update") {
         match updater_service::check_for_studio_update(env!("CARGO_PKG_VERSION")) {
-            Ok(res) => println!("current={} latest={} update_available={}", res.current_version, res.latest_version, res.update_available),
+            Ok(res) => println!(
+                "current={} latest={} update_available={}",
+                res.current_version, res.latest_version, res.update_available
+            ),
             Err(e) => eprintln!("Update check failed: {e}"),
         }
         return;

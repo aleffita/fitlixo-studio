@@ -29,9 +29,19 @@ pub fn inspect_repo(exec: &dyn CommandExecutor, repo_dir: &Path) -> RepoStatus {
     let dirty = git_stdout(exec, repo_dir, &["status", "--porcelain"])
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
-    let behind_str = git_stdout(exec, repo_dir, &["rev-list", "--count", "HEAD..origin/main"])
-        .or_else(|| git_stdout(exec, repo_dir, &["rev-list", "--count", "HEAD..origin/master"]))
-        .unwrap_or_else(|| "0".to_string());
+    let behind_str = git_stdout(
+        exec,
+        repo_dir,
+        &["rev-list", "--count", "HEAD..origin/main"],
+    )
+    .or_else(|| {
+        git_stdout(
+            exec,
+            repo_dir,
+            &["rev-list", "--count", "HEAD..origin/master"],
+        )
+    })
+    .unwrap_or_else(|| "0".to_string());
     let commits_behind = behind_str.trim().parse::<u32>().unwrap_or(0);
 
     RepoStatus {
@@ -43,7 +53,10 @@ pub fn inspect_repo(exec: &dyn CommandExecutor, repo_dir: &Path) -> RepoStatus {
     }
 }
 
-pub fn fetch_and_compare(exec: &dyn CommandExecutor, repo_dir: &Path) -> Result<RepoStatus, String> {
+pub fn fetch_and_compare(
+    exec: &dyn CommandExecutor,
+    repo_dir: &Path,
+) -> Result<RepoStatus, String> {
     if !repo_dir.join(".git").exists() {
         return Err(format!("Not a git repository: {}", repo_dir.display()));
     }

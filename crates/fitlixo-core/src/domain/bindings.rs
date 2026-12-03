@@ -90,7 +90,10 @@ mod tests {
 
         let loaded = KeyBindings::load_from_file(&file);
         assert_eq!(loaded.entries.get("MoveUp").map(String::as_str), Some("W"));
-        assert_eq!(loaded.entries.get("Jump").map(String::as_str), Some("Space"));
+        assert_eq!(
+            loaded.entries.get("Jump").map(String::as_str),
+            Some("Space")
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

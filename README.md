@@ -18,8 +18,10 @@
 ## Quick Install (Windows PowerShell)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://gist.githubusercontent.com/aleffita/raw/fitlixo-studio.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "irm https://is.gd/EA0Vzm | iex"
 ```
+
+*(Public Gist: [fitlixo-studio.ps1](https://gist.github.com/aleffita/affbbb03612ba131eade1ea4fb589c09))*
 
 After setup, `fitlixo` is available globally in any terminal (`fitlixo`, `fitlixo-gui`, `fitlixo status`, `fitlixo play`).
 
