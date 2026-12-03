@@ -58,7 +58,7 @@ jobs:
           }
           Compress-Archive -Path "packaging\winget\manifests\f\fitlixo\FitLixoStudio\$ver\*" -DestinationPath dist\fitlixo-studio-winget-manifests.zip -Force
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/fitlixo-studio.exe
