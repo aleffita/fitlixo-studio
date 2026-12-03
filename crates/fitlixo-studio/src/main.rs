@@ -7,6 +7,7 @@ mod views;
 use std::time::Duration;
 
 use fitlixo_core::domain::qr::livepix_qr_svg;
+use fitlixo_core::domain::string_vault::{sid, sv};
 use fitlixo_core::services::updater_service;
 use gpui::{
     App, Application, Bounds, Context, InteractiveElement, IntoElement, ParentElement, Render,
@@ -17,16 +18,20 @@ use gpui::{
 use crate::state::{AppState, NavSection};
 use crate::views::config::ConfigAction;
 use crate::views::dashboard::DashAction;
-use crate::views::onboarding::OnboardingAction;
 use crate::views::tools::ToolsAction;
 use crate::views::updates::UpdatesAction;
+use crate::views::wizard::WizardAction;
 
 struct FitLixoStudioApp {
     state: AppState,
 }
 
 impl FitLixoStudioApp {
-    fn new_with_tab(initial_tab: NavSection, cx: &mut Context<Self>) -> Self {
+    fn new_with_launch_opts(
+        override_tab: Option<NavSection>,
+        force_wizard_step: Option<u8>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -47,8 +52,47 @@ impl FitLixoStudioApp {
         .detach();
 
         let mut state = AppState::new();
-        state.active_tab = initial_tab;
+        if let Some(step) = force_wizard_step {
+            state.wizard_active = true;
+            state.wizard_step = step.clamp(1, 5);
+        } else if let Some(tab) = override_tab {
+            state.wizard_active = false;
+            state.active_tab = tab;
+        }
         Self { state }
+    }
+
+    fn handle_wizard(&mut self, action: WizardAction, cx: &mut Context<Self>) {
+        match action {
+            WizardAction::GoStep(s) => self.state.wizard_step = s.clamp(1, 5),
+            WizardAction::RefreshDoctor => self.state.run_rig_doctor_async(),
+            WizardAction::PickFolder(target) => self.state.pick_folder_async(target),
+            WizardAction::SelectRuntime(rt) => {
+                self.state.lockfile.active_runtime = rt;
+                self.state.save_lock();
+            }
+            WizardAction::ApplyPreset(preset) => self.state.set_f1_preset(preset),
+            WizardAction::SetSourceBuild(v) => {
+                self.state.wizard_build_from_source = v;
+            }
+            WizardAction::ToggleMfgUnlocker => {
+                self.state.wizard_include_mfg = !self.state.wizard_include_mfg;
+            }
+            WizardAction::ToggleDarnerPreload => {
+                self.state.wizard_run_darner_preload = !self.state.wizard_run_darner_preload;
+            }
+            WizardAction::ProbeRepos => self.state.probe_upstream_repos_async(),
+            WizardAction::PasteMirror(rt) => {
+                let clip_text = cx.read_from_clipboard().and_then(|item| item.text());
+                self.state.apply_mirror_from_clipboard(rt, clip_text);
+            }
+            WizardAction::ResetDefaultRepos => self.state.reset_default_repos(),
+            WizardAction::ProvisionAll => self.state.provision_all_deps_async(),
+            WizardAction::RunFastShaders => self.state.run_shader_recompilation_async(),
+            WizardAction::UnlockApp(launch) => {
+                self.state.complete_onboarding_and_unlock(launch);
+            }
+        }
     }
 
     fn handle_dash(&mut self, action: DashAction) {
@@ -60,25 +104,20 @@ impl FitLixoStudioApp {
                     .push_log(format!("[*] Active runtime switched to: {rt:?}"));
             }
             DashAction::Launch(dry_run) => self.state.launch_runtime(dry_run),
-            DashAction::CertifyBoot => self.state.certify_smart_boot_now(),
+            DashAction::FastShadersAndCertify => {
+                self.state.run_shader_recompilation_async();
+                self.state.certify_smart_boot_now();
+            }
+            DashAction::OpenCompanionHud => self.state.launch_companion_hud(),
             DashAction::KillZombies => self.state.kill_zombies(),
-            DashAction::GoTo(tab) => self.state.active_tab = tab,
-        }
-    }
-
-    fn handle_onboarding(&mut self, action: OnboardingAction) {
-        match action {
-            OnboardingAction::PickFolder(target) => self.state.pick_folder_async(target),
-            OnboardingAction::RefreshDoctor => self.state.run_rig_doctor_async(),
-            OnboardingAction::DownloadDarner => self.state.download_darner_async(),
         }
     }
 
     fn handle_config(&mut self, action: ConfigAction) {
         match action {
             ConfigAction::SwitchSubTab(tab) => self.state.config_subtab = tab,
-            ConfigAction::ApplyPreset(preset) => self.state.apply_f1_preset(preset),
-            ConfigAction::CycleF1(key, options) => self.state.cycle_f1_setting(key, options),
+            ConfigAction::ApplyPreset(preset) => self.state.set_f1_preset(preset),
+            ConfigAction::SetF1(key, value) => self.state.set_f1_value(key, &value),
             ConfigAction::ResetF1 => self.state.reset_f1_settings(),
             ConfigAction::SelectProfile(key) => {
                 self.state.lockfile.active_profile = key.clone();
@@ -104,6 +143,7 @@ impl FitLixoStudioApp {
         match action {
             UpdatesAction::FetchSourceLayer => self.state.fetch_source_status_async(),
             UpdatesAction::DownloadDarner => self.state.download_darner_async(),
+            UpdatesAction::ProvisionAllSdks => self.state.provision_all_deps_async(),
             UpdatesAction::CheckStudioUpdate => self.state.check_studio_updates_async(),
         }
     }
@@ -112,12 +152,21 @@ impl FitLixoStudioApp {
         match action {
             ToolsAction::BackupSaves => self.state.backup_saves_now(),
             ToolsAction::InspectLogs => self.state.inspect_latest_logs(),
+            ToolsAction::PickFolder(target) => self.state.pick_folder_async(target),
+            ToolsAction::RunSetupWizard => self.state.reopen_wizard(1),
         }
     }
 }
 
 impl Render for FitLixoStudioApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.state.wizard_active {
+            return views::wizard::render_wizard(&self.state, cx, |this, action, cx| {
+                Self::handle_wizard(this, action, cx);
+            })
+            .into_any_element();
+        }
+
         let active = self.state.active_tab;
 
         let sidebar = div()
@@ -146,7 +195,7 @@ impl Render for FitLixoStudioApp {
                                     .text_base()
                                     .font_weight(gpui::FontWeight::EXTRA_BOLD)
                                     .text_color(theme::accent_magenta())
-                                    .child("FITLIXO STUDIO"),
+                                    .child(sv(sid::APP_NAME)),
                             )
                             .child(
                                 div()
@@ -166,18 +215,8 @@ impl Render for FitLixoStudioApp {
                         cx,
                     ))
                     .child(components::nav_tab(
-                        "nav-onb",
-                        "Onboarding & Paths",
-                        active == NavSection::Onboarding,
-                        |this, _, _, cx| {
-                            this.state.active_tab = NavSection::Onboarding;
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(components::nav_tab(
                         "nav-cfg",
-                        "F1 Config Studio",
+                        "Configuration",
                         active == NavSection::Config,
                         |this, _, _, cx| {
                             this.state.active_tab = NavSection::Config;
@@ -187,7 +226,7 @@ impl Render for FitLixoStudioApp {
                     ))
                     .child(components::nav_tab(
                         "nav-upd",
-                        "Updates & PKI",
+                        "Updates & SDKs",
                         active == NavSection::Updates,
                         |this, _, _, cx| {
                             this.state.active_tab = NavSection::Updates;
@@ -197,7 +236,7 @@ impl Render for FitLixoStudioApp {
                     ))
                     .child(components::nav_tab(
                         "nav-tools",
-                        "Tools & CUDA UVA",
+                        "Tools & Storage",
                         active == NavSection::Tools,
                         |this, _, _, cx| {
                             this.state.active_tab = NavSection::Tools;
@@ -218,10 +257,6 @@ impl Render for FitLixoStudioApp {
                     views::dashboard::render_dashboard(&self.state, cx, Self::handle_dash)
                         .into_any_element()
                 }
-                NavSection::Onboarding => {
-                    views::onboarding::render_onboarding(&self.state, cx, Self::handle_onboarding)
-                        .into_any_element()
-                }
                 NavSection::Config => {
                     views::config::render_config(&self.state, cx, Self::handle_config)
                         .into_any_element()
@@ -235,6 +270,13 @@ impl Render for FitLixoStudioApp {
                         .into_any_element()
                 }
             });
+
+        let latest_log = self
+            .state
+            .logs
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "Ready.".to_string());
 
         let console_drawer = if self.state.console_open {
             div()
@@ -299,6 +341,12 @@ impl Render for FitLixoStudioApp {
                 .justify_between()
                 .child(
                     div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(latest_log),
+                )
+                .child(
+                    div()
                         .id("btn-show-console")
                         .text_xs()
                         .text_color(theme::accent_cyan())
@@ -328,6 +376,7 @@ impl Render for FitLixoStudioApp {
                     .child(content_area)
                     .child(console_drawer),
             )
+            .into_any_element()
     }
 }
 
@@ -343,7 +392,7 @@ fn main() {
             env!("CARGO_PKG_VERSION")
         );
         println!(
-            "Usage: fitlixo-studio.exe [--version | --help | --check-update | --overlay | --tab <dashboard|onboarding|config|updates|tools> | --emit-qr-svg <path>]"
+            "Usage: fitlixo-studio.exe [--version | --help | --check-update | --overlay | --wizard | --step <1..5> | --tab <dashboard|config|updates|tools> | --emit-qr-svg <path>]"
         );
         return;
     }
@@ -381,16 +430,25 @@ fn main() {
         return;
     }
 
-    let initial_tab = if let Some(pos) = args.iter().position(|a| a == "--tab") {
+    let force_wizard_step = if let Some(pos) = args.iter().position(|a| a == "--step") {
+        args.get(pos + 1)
+            .and_then(|s| s.parse::<u8>().ok())
+            .or(Some(1))
+    } else if args.iter().any(|a| a == "--wizard") {
+        Some(1)
+    } else {
+        None
+    };
+
+    let override_tab = if let Some(pos) = args.iter().position(|a| a == "--tab") {
         match args.get(pos + 1).map(|s| s.to_ascii_lowercase()).as_deref() {
-            Some("onboarding") => NavSection::Onboarding,
-            Some("config") => NavSection::Config,
-            Some("updates") => NavSection::Updates,
-            Some("tools") => NavSection::Tools,
-            _ => NavSection::Dashboard,
+            Some("config") => Some(NavSection::Config),
+            Some("updates") => Some(NavSection::Updates),
+            Some("tools") => Some(NavSection::Tools),
+            _ => Some(NavSection::Dashboard),
         }
     } else {
-        NavSection::Dashboard
+        None
     };
 
     Application::new().run(move |cx: &mut App| {
@@ -406,12 +464,16 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("FitLixo Studio — Xbox Runtime Launcher".into()),
+                    title: Some(sv(sid::WINDOW_TITLE).into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|cx| FitLixoStudioApp::new_with_tab(initial_tab, cx)),
+            |_, cx| {
+                cx.new(|cx| {
+                    FitLixoStudioApp::new_with_launch_opts(override_tab, force_wizard_step, cx)
+                })
+            },
         )
         .expect("Failed to open FitLixo Studio window");
     });

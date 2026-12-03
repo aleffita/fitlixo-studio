@@ -128,6 +128,88 @@ pub fn update_repo(
     }
 }
 
+pub fn apply_patch_stack(
+    exec: &dyn CommandExecutor,
+    repo_dir: &Path,
+    patch_files: &[&Path],
+) -> Result<usize, String> {
+    if !repo_dir.join(".git").exists() {
+        return Err(format!("Repository not cloned at {}", repo_dir.display()));
+    }
+    let mut applied = 0usize;
+    for patch in patch_files {
+        if !patch.exists() {
+            continue;
+        }
+        let patch_str = patch.display().to_string();
+        // Check reverse-apply first so already-applied patches remain idempotent.
+        let reverse_check = exec.run(
+            "git",
+            &["apply", "--reverse", "--check", &patch_str],
+            Some(repo_dir),
+        )?;
+        if reverse_check.success {
+            continue;
+        }
+        let forward_check = exec.run("git", &["apply", "--check", &patch_str], Some(repo_dir))?;
+        if !forward_check.success {
+            return Err(format!(
+                "Patch {} cannot apply cleanly: {}",
+                patch.display(),
+                forward_check.stderr
+            ));
+        }
+        let apply = exec.run("git", &["apply", "--index", &patch_str], Some(repo_dir))?;
+        if !apply.success {
+            return Err(format!(
+                "Failed applying patch {}: {}",
+                patch.display(),
+                apply.stderr
+            ));
+        }
+        applied += 1;
+    }
+    Ok(applied)
+}
+
+pub fn discover_patch_files(patches_dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut patches = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(patches_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("patch"))
+            {
+                patches.push(p);
+            }
+        }
+    }
+    patches.sort();
+    patches
+}
+
+pub fn probe_repo_url(exec: &dyn CommandExecutor, url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Empty repository URL".to_string());
+    }
+    let out = exec.run("git", &["ls-remote", "--exit-code", trimmed, "HEAD"], None)?;
+    if out.success {
+        let head = out
+            .stdout
+            .split_whitespace()
+            .next()
+            .unwrap_or("ok")
+            .chars()
+            .take(8)
+            .collect::<String>();
+        Ok(format!("HEAD {head}"))
+    } else {
+        Err(format!("Unreachable: {}", out.stderr.trim()))
+    }
+}
+
 fn git_stdout(exec: &dyn CommandExecutor, repo_dir: &Path, args: &[&str]) -> Option<String> {
     let out = exec.run("git", args, Some(repo_dir)).ok()?;
     if !out.success {

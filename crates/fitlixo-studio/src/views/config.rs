@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use fitlixo_core::domain::f1_settings::F1Preset;
+use fitlixo_core::domain::string_vault::{sid, sv};
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     div,
@@ -14,71 +15,87 @@ use crate::theme;
 pub enum ConfigAction {
     SwitchSubTab(ConfigSubTab),
     ApplyPreset(F1Preset),
-    CycleF1(&'static str, &'static [&'static str]),
+    SetF1(&'static str, String),
     ResetF1,
     SelectProfile(String),
     ToggleFullscreen,
     ToggleSmartBootLock,
 }
 
-fn setting_row<T: 'static>(
+fn switch_setting<T: 'static>(
     state: &AppState,
     key: &'static str,
-    label: &'static str,
-    options: &'static [&'static str],
+    label: &str,
+    desc: &str,
+    cx: &mut Context<T>,
+    on_action: impl Fn(&mut T, ConfigAction) + Copy + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let checked = state.f1_settings.get(key) == "1";
+    let next_val = if checked { "0" } else { "1" };
+    let mod_tag = if state.f1_settings.is_modified(key) {
+        format!("{desc} • modified")
+    } else {
+        desc.to_string()
+    };
+    components::switch_control(
+        gpui::SharedString::from(format!("f1-sw-{key}")),
+        label.to_string(),
+        mod_tag,
+        checked,
+        cx,
+        move |this, _| {
+            on_action(this, ConfigAction::SetF1(key, next_val.to_string()));
+        },
+    )
+}
+
+fn segmented_setting<T: 'static>(
+    state: &AppState,
+    key: &'static str,
+    label: &str,
+    options: Vec<(String, String)>,
     cx: &mut Context<T>,
     on_action: impl Fn(&mut T, ConfigAction) + Copy + 'static,
 ) -> gpui::Div {
-    let val = state.f1_settings.get(key).to_string();
+    let cur = state.f1_settings.get(key).to_string();
     let modified = state.f1_settings.is_modified(key);
     div()
+        .p_2p5()
+        .rounded_lg()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(if modified {
+            theme::accent_gold()
+        } else {
+            theme::border_subtle()
+        })
         .flex()
         .items_center()
         .justify_between()
-        .py_1p5()
-        .px_2()
-        .rounded_lg()
-        .bg(theme::bg_surface())
+        .gap_3()
         .child(
             div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
-                        .child(label),
-                )
-                .child(div().text_xs().text_color(theme::text_muted()).child(key)),
-        )
-        .child(
-            div()
-                .id(gpui::SharedString::from(format!("f1-{key}")))
-                .px_3()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .border_1()
-                .border_color(if modified {
-                    theme::accent_gold()
-                } else {
-                    theme::border_cyan()
-                })
-                .bg(theme::bg_elevated())
                 .text_xs()
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(if modified {
-                    theme::accent_gold()
-                } else {
-                    theme::accent_cyan()
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    on_action(this, ConfigAction::CycleF1(key, options));
-                    cx.notify();
-                }))
-                .child(val),
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary())
+                .child(label.to_string()),
         )
+        .child(components::segmented_selector(
+            Box::leak(format!("f1-seg-{key}").into_boxed_str()),
+            &options,
+            &cur,
+            cx,
+            move |this, val, _| {
+                on_action(this, ConfigAction::SetF1(key, val));
+            },
+        ))
+}
+
+fn opts_plain(items: &[(&str, &str)]) -> Vec<(String, String)> {
+    items
+        .iter()
+        .map(|(l, v)| ((*l).to_string(), (*v).to_string()))
+        .collect()
 }
 
 pub fn render_config<T: 'static>(
@@ -88,14 +105,62 @@ pub fn render_config<T: 'static>(
 ) -> impl IntoElement {
     let sub = state.config_subtab;
     let subtabs = [
-        (ConfigSubTab::Picture, "Picture & Presets"),
-        (ConfigSubTab::Lighting, "Lighting"),
-        (ConfigSubTab::Memory, "Memory"),
-        (ConfigSubTab::FrameGen, "Frame Gen"),
-        (ConfigSubTab::DisplayStats, "Display & F3 Stats"),
-        (ConfigSubTab::ControlsBindings, "Controls & Bindings"),
-        (ConfigSubTab::Advanced, "Advanced"),
-        (ConfigSubTab::LaunchProfiles, "Launch Profiles"),
+        (ConfigSubTab::Picture, sv(sid::CFG_SUB_PICTURE)),
+        (ConfigSubTab::Lighting, sv(sid::CFG_SUB_LIGHTING)),
+        (ConfigSubTab::Memory, sv(sid::CFG_SUB_MEMORY)),
+        (ConfigSubTab::FrameGen, sv(sid::CFG_SUB_FRAMEGEN)),
+        (ConfigSubTab::DisplayStats, sv(sid::CFG_SUB_DISPLAY)),
+        (ConfigSubTab::ControlsBindings, sv(sid::CFG_SUB_CONTROLS)),
+        (ConfigSubTab::Advanced, sv(sid::CFG_SUB_ADVANCED)),
+        (ConfigSubTab::LaunchProfiles, sv(sid::CFG_SUB_PROFILES)),
+    ];
+
+    let cur_preset = state.f1_settings.get("DARNER_MENU_PRESET").to_string();
+    let preset_opts = vec![
+        (
+            sv(sid::CFG_PRESET_LOWEST).to_string(),
+            F1Preset::Tier1MaxFps.as_str().to_string(),
+        ),
+        (
+            sv(sid::CFG_PRESET_LOW).to_string(),
+            F1Preset::Low.as_str().to_string(),
+        ),
+        (
+            sv(sid::CFG_PRESET_MED).to_string(),
+            F1Preset::Medium.as_str().to_string(),
+        ),
+        (
+            sv(sid::CFG_PRESET_HIGH).to_string(),
+            F1Preset::High.as_str().to_string(),
+        ),
+        (
+            sv(sid::CFG_PRESET_VHIGH).to_string(),
+            F1Preset::VeryHigh.as_str().to_string(),
+        ),
+        (
+            sv(sid::CFG_PRESET_MAX).to_string(),
+            F1Preset::Max.as_str().to_string(),
+        ),
+    ];
+
+    let console_opts = vec![
+        (
+            sv(sid::PROF_LABEL_HIGH).to_string(),
+            sv(sid::CLI_CONSOLE_HIGH).to_string(),
+        ),
+        (
+            sv(sid::PROF_LABEL_COMPACT).to_string(),
+            sv(sid::CLI_CONSOLE_COMPACT).to_string(),
+        ),
+    ];
+
+    let dlss_opts = vec![
+        ("Quality".to_string(), sv(sid::DLSS_QUALITY).to_string()),
+        ("Balanced".to_string(), sv(sid::DLSS_BALANCED).to_string()),
+        ("Mode 1".to_string(), sv(sid::DLSS_PERF).to_string()),
+        ("Mode 2".to_string(), sv(sid::DLSS_ULTRA_PERF).to_string()),
+        ("Native AA".to_string(), sv(sid::DLSS_DLAA).to_string()),
+        ("Off".to_string(), sv(sid::DLSS_OFF).to_string()),
     ];
 
     let body = match sub {
@@ -104,96 +169,101 @@ pub fn render_config<T: 'static>(
             .flex_col()
             .gap_2()
             .child(
-                div().flex().flex_wrap().gap_2().mb_2().children(
-                    [
-                        (F1Preset::UltraPerformance, "ULTRA PERF"),
-                        (F1Preset::Low, "LOW"),
-                        (F1Preset::Medium, "MEDIUM"),
-                        (F1Preset::High, "HIGH"),
-                        (F1Preset::VeryHigh, "VERY HIGH"),
-                        (F1Preset::Max, "MAX"),
-                    ]
-                    .into_iter()
-                    .map(|(p, lbl)| {
-                        components::secondary_button(
-                            gpui::SharedString::from(format!("pre-{lbl}")),
-                            lbl,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            on_action(this, ConfigAction::ApplyPreset(p));
-                            cx.notify();
-                        }))
-                    }),
-                ),
+                div()
+                    .p_2p5()
+                    .rounded_lg()
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child("Graphics Quality Tier"),
+                    )
+                    .child(components::segmented_selector(
+                        "cfg-preset",
+                        &preset_opts,
+                        &cur_preset,
+                        cx,
+                        move |this, val, _| {
+                            on_action(this, ConfigAction::ApplyPreset(F1Preset::from_str_loose(&val)));
+                        },
+                    )),
             )
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_MENU_CONSOLE",
-                "Console Profile",
-                &["series-x", "series-s"],
+                sv(sid::CFG_CONSOLE_TARGET),
+                console_opts,
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_MENU_RES",
-                "Series X Resolution",
-                &["1440", "1080to1440", "4k"],
+                sv(sid::CFG_RES_PRIMARY),
+                opts_plain(&[("1440p", "1440"), ("1080p→1440p", "1080to1440"), ("4K", "4k")]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_MENU_S_RES",
-                "Series S Resolution",
-                &["720", "626", "540", "360"],
+                sv(sid::CFG_RES_COMPACT),
+                opts_plain(&[("720p", "720"), ("626p", "626"), ("540p", "540"), ("360p", "360")]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_MENU_DLSS",
-                "DLSS Mode",
-                &[
-                    "quality",
-                    "balanced",
-                    "performance",
-                    "ultraperformance",
-                    "dlaa",
-                    "off",
-                ],
+                sv(sid::CFG_UPSCALER_MODE),
+                dlss_opts,
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_DLSS_PRESET",
-                "DLSS Model",
-                &["default", "auto", "k", "j", "m", "l"],
+                "Upscaler Model Revision",
+                opts_plain(&[
+                    ("Default", "default"),
+                    ("Auto", "auto"),
+                    ("K", "k"),
+                    ("J", "j"),
+                    ("M", "m"),
+                    ("L", "l"),
+                ]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_HW_RT",
                 "Hardware Ray Tracing",
-                &["0", "1"],
+                "Enable hardware acceleration structures where supported",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_BVH_BUILDER",
-                "BVH Builder (RT)",
-                &["0", "1"],
+                "GPU BVH Builder",
+                "Build ray-tracing geometry structures asynchronously on GPU",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_MENU_FPS",
                 "Frame Rate Cap",
-                &["none", "120", "60", "30"],
+                opts_plain(&[("Uncapped", "none"), ("120", "120"), ("60", "60"), ("30", "30")]),
                 cx,
                 on_action,
             )),
@@ -202,67 +272,67 @@ pub fn render_config<T: 'static>(
             .flex()
             .flex_col()
             .gap_2()
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_AMBIENT",
-                "Light Estimate",
-                &["0.8", "1", "0.5", "off"],
+                "Ambient Light Estimate",
+                opts_plain(&[("0.8", "0.8"), ("1.0", "1"), ("0.5", "0.5"), ("Off", "off")]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_SHADOW_LIFT",
-                "Gray Shadow Lift",
-                &["0", "0.06", "0.12", "0.21", "0.3"],
+                "Shadow Tone Floor",
+                opts_plain(&[("0", "0"), ("0.06", "0.06"), ("0.12", "0.12"), ("0.21", "0.21"), ("0.30", "0.3")]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_PROBE_NEUTRAL",
-                "Neutral Probe Light",
-                &["0", "1"],
+                "Neutral Probe Lighting",
+                "Clamp indirect bounce probe tint",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_AMBIENT_SPECULAR",
-                "Reflection Estimate",
-                &["0", "1"],
+                "Specular Reflection Estimate",
+                "Estimate secondary reflection passes cleanly",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_AMBIENT_AIR",
-                "Fog Cap",
-                &["0.5", "0.6", "0.75", "1", "1.5", "2", "none"],
+                "Atmospheric Fog Cap",
+                opts_plain(&[("0.5", "0.5"), ("0.75", "0.75"), ("1.0", "1"), ("1.5", "1.5"), ("None", "none")]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_WATER_LIGHT",
-                "Water Light",
-                &["0", "1"],
+                "Water Lighting Passes",
+                "Enable water surface bounce shading",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_LEAVE_OUT",
-                "Skip Face/Heat Passes",
-                &["1", "0"],
+                "Skip Heavy Post Passes",
+                "Bypass redundant heat/face full-screen passes",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_PAINTED_EVERY",
-                "Repainted Textures",
-                &["off", "4", "1"],
+                "Texture Re-Paint Interval",
+                opts_plain(&[("Off", "off"), ("Every 4", "4"), ("Every 1", "1")]),
                 cx,
                 on_action,
             )),
@@ -271,35 +341,42 @@ pub fn render_config<T: 'static>(
             .flex()
             .flex_col()
             .gap_2()
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_VRAM_BUDGET_MB",
-                "Video Memory Limit (MB)",
-                &["auto", "4096", "6144", "8192", "10240", "12288"],
+                "Video Memory Pool (MB)",
+                opts_plain(&[
+                    ("Auto", "auto"),
+                    ("4 GB", "4096"),
+                    ("6 GB", "6144"),
+                    ("8 GB", "8192"),
+                    ("10 GB", "10240"),
+                    ("12 GB", "12288"),
+                ]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_SOFT_VIEWS",
-                "Soft Views (No Cut Freezes)",
-                &["1", "0"],
+                "Non-Blocking Descriptor Views",
+                "Reduce camera-cut frame hitches",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_TEXTURE_NO_WAIT",
-                "Texture No Wait",
-                &["1", "0"],
+                "Asynchronous Texture Staging",
+                "Avoid stalling command submission on background uploads",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_WC_NO_BACK",
-                "Skip Big Copy-Backs",
-                &["1", "0"],
+                "Skip Large CPU Readbacks",
+                "Keep large staging pools GPU-resident",
                 cx,
                 on_action,
             )),
@@ -308,43 +385,43 @@ pub fn render_config<T: 'static>(
             .flex()
             .flex_col()
             .gap_2()
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_MENU_FRAMEGEN",
-                "Frame Generation",
-                &["off", "2", "3", "4", "5", "6"],
+                "Frame Multiplier",
+                opts_plain(&[("Off", "off"), ("2x", "2"), ("3x", "3"), ("4x", "4"), ("5x", "5"), ("6x", "6")]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_MENU_FG_TYPE",
-                "Frame Gen Type",
-                &["auto", "dlss", "fsr3", "fsr4"],
+                "Frame Gen Backend",
+                opts_plain(&[("Auto", "auto"), ("DLSS", "dlss"), ("FSR 3", "fsr3"), ("FSR 4", "fsr4")]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_MOVIE_GATE",
-                "Pause FG in Movies",
-                &["0", "1"],
+                "Pause During Cutscenes",
+                "Temporarily bypass interpolation in pre-rendered video",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_MFG_UNLOCKER",
-                "MFG Unlocker (RTX 20/30 Mod)",
-                &["0", "1"],
+                "Multi-Frame Mod (RTX 20/30)",
+                "Load installed unlocker module before device initialization",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_FORCE_MFG_RTX40",
-                "Force 3X on RTX 40 (Mod)",
-                &["0", "1"],
+                "Force 3x Multiplier (RTX 40)",
+                "Override native hardware cap when mod is enabled",
                 cx,
                 on_action,
             )),
@@ -353,59 +430,59 @@ pub fn render_config<T: 'static>(
             .flex()
             .flex_col()
             .gap_2()
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_ADVISOR",
-                "What Limits FPS (F2)",
-                &["0", "1"],
+                "Framerate Limiter Telemetry",
+                "Display live CPU/GPU bottleneck indicator",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_FPS_LINE",
-                "FPS at Top",
-                &["1", "0"],
+                "Compact Top FPS Counter",
+                "Show minimal frame timing banner at top of screen",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_FULLSCREEN",
-                "Fullscreen (Borderless)",
-                &["0", "1"],
+                "Borderless Fullscreen",
+                "Match native monitor resolution without window borders",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_HDR",
                 "HDR Output",
-                &["0", "1"],
+                "Request 10-bit wide color swapchain",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_PANEL",
-                "Stats Panel (F3)",
-                &["0", "1"],
+                "Detailed Telemetry Panel",
+                "Enable extended CPU/GPU/VRAM overlay metrics",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_PANEL_SEE",
-                "Panel See-Through (%)",
-                &["0", "25", "50", "75"],
+                "HUD Opacity Fade",
+                opts_plain(&[("Solid", "0"), ("25%", "25"), ("50%", "50"), ("75%", "75")]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_PANEL_GRAPHS",
-                "Panel Graphs",
-                &["1", "0"],
+                "Frametime History Graphs",
+                "Render rolling GPU/CPU latency charts inside overlay",
                 cx,
                 on_action,
             )),
@@ -414,106 +491,83 @@ pub fn render_config<T: 'static>(
             .flex()
             .flex_col()
             .gap_2()
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_CONTROLS",
-                "Controls Mode",
-                &["auto", "keyboard", "gamepad", "dualsense"],
+                "Active Input Mode",
+                opts_plain(&[
+                    ("Auto", "auto"),
+                    ("Keyboard", "keyboard"),
+                    ("Gamepad", "gamepad"),
+                    ("DualSense", "dualsense"),
+                ]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_NATIVE_MOUSE",
-                "Native 1:1 Mouse Aiming",
-                &["1", "0"],
+                "Raw 1:1 Mouse Input",
+                "Direct hardware delta aiming without acceleration curve",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_MENU_MOUSE",
-                "Mouse in Map & Menus",
-                &["1", "0"],
+                "Cursor in Menus & Map",
+                "Allow pointer navigation inside UI overlays",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_MNK",
-                "Mouse & Keyboard (bindings.ini)",
-                &["0", "1"],
+                "Custom Key Mapping File",
+                "Load local bindings.ini key remaps",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_VEHICLE_AUTO_CENTER",
-                "Vehicle Auto-Center",
-                &["0", "1"],
+                "Camera Auto-Center",
+                "Re-center trailing camera automatically during movement",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_PROMPTS",
-                "Button Prompts",
-                &["auto", "xbox", "keyboard", "playstation"],
+                "Button Icon Prompts",
+                opts_plain(&[
+                    ("Auto", "auto"),
+                    ("Xbox", "xbox"),
+                    ("Keyboard", "keyboard"),
+                    ("PlayStation", "playstation"),
+                ]),
                 cx,
                 on_action,
             ))
             .child(
                 div()
-                    .mt_2()
-                    .p_2()
+                    .mt_1()
+                    .p_2p5()
                     .rounded_lg()
                     .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_subtle())
                     .text_xs()
                     .text_color(theme::text_muted())
                     .child(format!(
-                        "bindings.ini: Move={}/{}/{}/{}  RT={}  LT={}  Sens={}",
-                        state
-                            .key_bindings
-                            .entries
-                            .get("MoveUp")
-                            .map(String::as_str)
-                            .unwrap_or("W"),
-                        state
-                            .key_bindings
-                            .entries
-                            .get("MoveLeft")
-                            .map(String::as_str)
-                            .unwrap_or("A"),
-                        state
-                            .key_bindings
-                            .entries
-                            .get("MoveDown")
-                            .map(String::as_str)
-                            .unwrap_or("S"),
-                        state
-                            .key_bindings
-                            .entries
-                            .get("MoveRight")
-                            .map(String::as_str)
-                            .unwrap_or("D"),
-                        state
-                            .key_bindings
-                            .entries
-                            .get("RT")
-                            .map(String::as_str)
-                            .unwrap_or("Mouse1"),
-                        state
-                            .key_bindings
-                            .entries
-                            .get("LT")
-                            .map(String::as_str)
-                            .unwrap_or("Mouse2"),
-                        state
-                            .key_bindings
-                            .entries
-                            .get("Sensitivity")
-                            .map(String::as_str)
-                            .unwrap_or("0.135"),
+                        "Active bindings.ini: Move={}/{}/{}/{}  |  Primary={}  Secondary={}  Sens={}",
+                        state.key_bindings.entries.get("MoveUp").map(String::as_str).unwrap_or("W"),
+                        state.key_bindings.entries.get("MoveLeft").map(String::as_str).unwrap_or("A"),
+                        state.key_bindings.entries.get("MoveDown").map(String::as_str).unwrap_or("S"),
+                        state.key_bindings.entries.get("MoveRight").map(String::as_str).unwrap_or("D"),
+                        state.key_bindings.entries.get("RT").map(String::as_str).unwrap_or("Mouse1"),
+                        state.key_bindings.entries.get("LT").map(String::as_str).unwrap_or("Mouse2"),
+                        state.key_bindings.entries.get("Sensitivity").map(String::as_str).unwrap_or("0.135"),
                     )),
             ),
 
@@ -521,59 +575,59 @@ pub fn render_config<T: 'static>(
             .flex()
             .flex_col()
             .gap_2()
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_EARLY_DEPTH",
-                "Early Depth Test",
-                &["1", "0"],
+                "Early Z Depth Optimization",
+                "Skip pixel shading behind opaque geometry",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_RELAY",
-                "Relay Stage",
-                &["2", "1", "0"],
+                "Compute Relay Mode",
+                opts_plain(&[("2 (Default)", "2"), ("1", "1"), ("0", "0")]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_CARD_STEPS",
-                "Card Steps",
-                &["2", "1", "0"],
+                "GPU Step Granularity",
+                opts_plain(&[("2", "2"), ("1", "1"), ("0", "0")]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_INDIRECT_BATCH",
-                "Indirect Batch",
-                &["2", "1", "0"],
+                "Indirect Execute Batching",
+                opts_plain(&[("2", "2"), ("1", "1"), ("0", "0")]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_THIN",
-                "Thin Lists",
-                &["1", "0"],
+                "Compact Command Lists",
+                "Use lightweight wrapper path where supported",
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(segmented_setting(
                 state,
                 "DARNER_JOIN_PARTS",
-                "Join Parts",
-                &["8", "1"],
+                "Copy Merge Threshold",
+                opts_plain(&[("8", "8"), ("1", "1")]),
                 cx,
                 on_action,
             ))
-            .child(setting_row(
+            .child(switch_setting(
                 state,
                 "DARNER_ASYNC_SUBMIT",
-                "Async Submit",
-                &["0", "1"],
+                "Asynchronous Queue Submit",
+                "Offload queue submission onto dedicated worker thread",
                 cx,
                 on_action,
             )),
@@ -597,7 +651,7 @@ pub fn render_config<T: 'static>(
                 .lockfile
                 .profiles
                 .iter()
-                .map(|(k, v)| (k.clone(), v.display_name.clone()))
+                .map(|(k, v)| (v.display_name.clone(), k.clone()))
                 .collect();
 
             div()
@@ -606,80 +660,55 @@ pub fn render_config<T: 'static>(
                 .gap_3()
                 .child(
                     div()
+                        .p_2p5()
+                        .rounded_lg()
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
                         .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(profile_keys.into_iter().map(|(key, label)| {
-                            let is_active = state.lockfile.active_profile == key;
-                            let k_clone = key.clone();
-                            div()
-                                .id(gpui::SharedString::from(format!("prof-{key}")))
-                                .px_3()
-                                .py_1p5()
-                                .rounded_lg()
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(if is_active {
-                                    theme::accent_magenta()
-                                } else {
-                                    theme::border_subtle()
-                                })
-                                .bg(if is_active {
-                                    theme::bg_elevated()
-                                } else {
-                                    theme::bg_surface()
-                                })
-                                .text_xs()
-                                .text_color(theme::text_primary())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    on_action(this, ConfigAction::SelectProfile(k_clone.clone()));
-                                    cx.notify();
-                                }))
-                                .child(label)
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
+                        .items_center()
+                        .justify_between()
                         .gap_3()
                         .child(
-                            components::secondary_button(
-                                "toggle-fs",
-                                if active.fullscreen {
-                                    "Fullscreen: ON"
-                                } else {
-                                    "Fullscreen: OFF"
-                                },
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    on_action(this, ConfigAction::ToggleFullscreen);
-                                    cx.notify();
-                                },
-                            )),
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child("Active Launch Profile"),
                         )
-                        .child(
-                            components::secondary_button(
-                                "toggle-sbl",
-                                if state.lockfile.shader_accel.smart_boot_lock {
-                                    "O(1) Smart Boot Lock: ON"
-                                } else {
-                                    "O(1) Smart Boot Lock: OFF"
-                                },
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    on_action(this, ConfigAction::ToggleSmartBootLock);
-                                    cx.notify();
-                                },
-                            )),
-                        ),
+                        .child(components::segmented_selector(
+                            "cfg-profile-sel",
+                            &profile_keys,
+                            &state.lockfile.active_profile,
+                            cx,
+                            move |this, val, _| {
+                                on_action(this, ConfigAction::SelectProfile(val));
+                            },
+                        )),
                 )
+                .child(components::switch_control(
+                    "sw-prof-fs",
+                    "Launch Fullscreen",
+                    "Pass borderless fullscreen launch flag",
+                    active.fullscreen,
+                    cx,
+                    move |this, _| on_action(this, ConfigAction::ToggleFullscreen),
+                ))
+                .child(components::switch_control(
+                    "sw-prof-sbl",
+                    "Fast Boot Certification",
+                    "Skip repeated shader warmup when binary and packages are unchanged",
+                    state.lockfile.shader_accel.smart_boot_lock,
+                    cx,
+                    move |this, _| on_action(this, ConfigAction::ToggleSmartBootLock),
+                ))
                 .child(
                     div()
                         .p_3()
                         .rounded_lg()
                         .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
                         .text_xs()
                         .text_color(theme::accent_cyan())
                         .child(preview),
@@ -692,7 +721,7 @@ pub fn render_config<T: 'static>(
         .flex_col()
         .gap_3()
         .child(
-            components::neon_card()
+            components::card()
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -700,19 +729,22 @@ pub fn render_config<T: 'static>(
                     div()
                         .flex()
                         .flex_col()
+                        .gap_0p5()
                         .child(
                             div()
                                 .text_lg()
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(theme::text_primary())
-                                .child("9-Page F1 Settings & Profile Studio"),
+                                .child("Runtime Configuration"),
                         )
-                        .child(div().text_xs().text_color(theme::text_muted()).child(
-                            "Synced live to darner-settings.txt. Amber = modified from default.",
-                        )),
+                        .child(
+                            div().text_xs().text_color(theme::text_muted()).child(
+                                "All changes save immediately to runtime configuration files.",
+                            ),
+                        ),
                 )
                 .child(
-                    components::danger_button("btn-reset-f1", "Reset F1 Defaults").on_click(
+                    components::danger_button("btn-reset-f1", "Reset Defaults").on_click(
                         cx.listener(move |this, _, _, cx| {
                             on_action(this, ConfigAction::ResetF1);
                             cx.notify();
@@ -729,13 +761,13 @@ pub fn render_config<T: 'static>(
                     let active = sub == tab;
                     div()
                         .id(gpui::SharedString::from(format!("sub-{label}")))
-                        .px_2p5()
-                        .py_1()
-                        .rounded_md()
+                        .px_3()
+                        .py_1p5()
+                        .rounded_lg()
                         .cursor_pointer()
                         .border_1()
                         .border_color(if active {
-                            theme::accent_cyan()
+                            theme::border_cyan()
                         } else {
                             theme::border_subtle()
                         })
@@ -745,8 +777,13 @@ pub fn render_config<T: 'static>(
                             theme::bg_surface()
                         })
                         .text_xs()
+                        .font_weight(if active {
+                            gpui::FontWeight::BOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
                         .text_color(if active {
-                            theme::accent_cyan()
+                            theme::text_primary()
                         } else {
                             theme::text_muted()
                         })

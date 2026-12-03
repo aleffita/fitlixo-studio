@@ -1,20 +1,18 @@
 use fitlixo_core::domain::lockfile::RuntimeBackend;
-use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    div,
-};
+use fitlixo_core::domain::string_vault::{sid, sv};
+use gpui::{Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div};
 
 use crate::components;
-use crate::state::{AppState, NavSection};
+use crate::state::AppState;
 use crate::theme;
 
 #[derive(Debug, Clone, Copy)]
 pub enum DashAction {
     SelectRuntime(RuntimeBackend),
     Launch(bool),
-    CertifyBoot,
+    FastShadersAndCertify,
+    OpenCompanionHud,
     KillZombies,
-    GoTo(NavSection),
 }
 
 pub fn render_dashboard<T: 'static>(
@@ -41,6 +39,11 @@ pub fn render_dashboard<T: 'static>(
     .count() as u8;
 
     let active_profile = state.lockfile.active_profile_cfg();
+    let rt_opts = vec![
+        ("Windows Layer".to_string(), RuntimeBackend::Darner),
+        ("Linux / WSL".to_string(), RuntimeBackend::XMem),
+        ("Custom Source".to_string(), RuntimeBackend::SourceLayer),
+    ];
 
     div()
         .flex()
@@ -50,7 +53,7 @@ pub fn render_dashboard<T: 'static>(
             div()
                 .rounded_xl()
                 .border_1()
-                .border_color(theme::border_neon())
+                .border_color(theme::border_subtle())
                 .bg(theme::sunset_banner_gradient())
                 .p_5()
                 .flex()
@@ -71,17 +74,14 @@ pub fn render_dashboard<T: 'static>(
                                         .text_xl()
                                         .font_weight(gpui::FontWeight::EXTRA_BOLD)
                                         .text_color(theme::text_primary())
-                                        .child("FITLIXO STUDIO"),
+                                        .child(sv(sid::APP_NAME)),
                                 )
                                 .child(components::five_star_badge(stars))
                                 .child(if state.boot_certified {
-                                    components::pill(
-                                        "O(1) SMART BOOT CERTIFIED",
-                                        theme::status_ok(),
-                                    )
+                                    components::pill(sv(sid::BOOT_READY_BADGE), theme::status_ok())
                                 } else {
                                     components::pill(
-                                        "WARMUP / PRECOMPILE NEEDED",
+                                        sv(sid::BOOT_NEEDED_BADGE),
                                         theme::status_warn(),
                                     )
                                 }),
@@ -91,54 +91,30 @@ pub fn render_dashboard<T: 'static>(
                                 .text_sm()
                                 .text_color(theme::text_muted())
                                 .child(format!(
-                                    "Profile: {}  |  GPU: {} ({} MiB)  |  CUDA UVA: {}",
+                                    "Profile: {}  |  GPU: {} ({} MiB)",
                                     active_profile.display_name,
                                     state.rig.cuda_uma.gpu_name,
                                     state.rig.cuda_uma.vram_mb,
-                                    if state.rig.cuda_uma.uva_interop_eligible {
-                                        "ELIGIBLE"
-                                    } else {
-                                        "N/A"
-                                    }
                                 )),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .mt_2()
-                                .child(rt_pill(
-                                    "rt-darner",
-                                    "Darner (Prebuilt / Rig)",
-                                    rt == RuntimeBackend::Darner,
-                                    RuntimeBackend::Darner,
-                                    cx,
-                                    on_action,
-                                ))
-                                .child(rt_pill(
-                                    "rt-xmem",
-                                    "XMem (Linux UMA)",
-                                    rt == RuntimeBackend::XMem,
-                                    RuntimeBackend::XMem,
-                                    cx,
-                                    on_action,
-                                ))
-                                .child(rt_pill(
-                                    "rt-src",
-                                    "SourceLayer (Custom)",
-                                    rt == RuntimeBackend::SourceLayer,
-                                    RuntimeBackend::SourceLayer,
-                                    cx,
-                                    on_action,
-                                )),
-                        ),
+                        .child(div().mt_1().flex().items_center().child(
+                            components::segmented_selector(
+                                "dash-rt-sel",
+                                &rt_opts,
+                                &rt,
+                                cx,
+                                move |this, backend, _| {
+                                    on_action(this, DashAction::SelectRuntime(backend));
+                                },
+                            ),
+                        )),
                 )
                 .child(components::retro_sun_canvas(120.0, 90.0)),
         )
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .gap_3()
                 .child(
                     components::primary_button(
@@ -151,7 +127,7 @@ pub fn render_dashboard<T: 'static>(
                     })),
                 )
                 .child(
-                    components::secondary_button("btn-dry-run", "DRY RUN").on_click(cx.listener(
+                    components::secondary_button("btn-dry-run", "Dry Run").on_click(cx.listener(
                         move |this, _, _, cx| {
                             on_action(this, DashAction::Launch(true));
                             cx.notify();
@@ -159,17 +135,17 @@ pub fn render_dashboard<T: 'static>(
                     )),
                 )
                 .child(
-                    components::secondary_button("btn-certify", "CERTIFY O(1) BOOT").on_click(
+                    components::secondary_button("btn-certify", "Prepare Shader Cache").on_click(
                         cx.listener(move |this, _, _, cx| {
-                            on_action(this, DashAction::CertifyBoot);
+                            on_action(this, DashAction::FastShadersAndCertify);
                             cx.notify();
                         }),
                     ),
                 )
                 .child(
-                    components::secondary_button("btn-setup-wiz", "ONBOARDING").on_click(
+                    components::secondary_button("btn-hud", "Open Quick HUD").on_click(
                         cx.listener(move |this, _, _, cx| {
-                            on_action(this, DashAction::GoTo(NavSection::Onboarding));
+                            on_action(this, DashAction::OpenCompanionHud);
                             cx.notify();
                         }),
                     ),
@@ -187,7 +163,7 @@ pub fn render_dashboard<T: 'static>(
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(theme::accent_cyan())
-                                .child("Package & Runtime"),
+                                .child("Application & Runtime"),
                         )
                         .child(
                             div()
@@ -198,12 +174,9 @@ pub fn render_dashboard<T: 'static>(
                                     theme::status_err()
                                 })
                                 .child(if pkg_ok {
-                                    format!(
-                                        "GDK Package: Valid ({})",
-                                        state.lockfile.package_exe_name
-                                    )
+                                    format!("Package: Ready ({})", state.lockfile.package_exe_name)
                                 } else {
-                                    "GDK Package: Missing or incomplete (set in Onboarding)"
+                                    "Package: Not configured (select in Tools & Storage)"
                                         .to_string()
                                 }),
                         )
@@ -216,9 +189,9 @@ pub fn render_dashboard<T: 'static>(
                                     theme::status_warn()
                                 })
                                 .child(if rt_ready {
-                                    "Active Runtime: Ready"
+                                    "Runtime Binary: Ready"
                                 } else {
-                                    "Active Runtime: Not provisioned yet"
+                                    "Runtime Binary: Install via Updates or Setup Wizard"
                                 }),
                         ),
                 )
@@ -230,14 +203,14 @@ pub fn render_dashboard<T: 'static>(
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(theme::accent_magenta())
-                                .child("Lyapunov & CUDA UVA Doctor"),
+                                .child("System Memory & GPU Bridge"),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme::text_primary())
                                 .child(format!(
-                                    "Free RAM: {} MiB  |  Free Commit: {} MiB  |  CC: {}",
+                                    "Free RAM: {} MiB  |  Commit Headroom: {} MiB  |  CC: {}",
                                     state.rig.avail_phys_mb,
                                     state.rig.avail_commit_mb,
                                     state.rig.cuda_uma.compute_cap
@@ -248,7 +221,7 @@ pub fn render_dashboard<T: 'static>(
                                 .text_xs()
                                 .text_color(theme::text_muted())
                                 .child(format!(
-                                    "Workers: {}  |  KEEP_FREE: {} MiB  |  FG: {}",
+                                    "Worker Threads: {}  |  Reserve Floor: {} MiB  |  FG: {}",
                                     state.rig.cuda_uma.recommended_workers,
                                     state.rig.cuda_uma.recommended_keep_free_mb,
                                     state.rig.recommended_frame_gen
@@ -272,7 +245,7 @@ pub fn render_dashboard<T: 'static>(
                             )),
                     )
                     .child(
-                        components::danger_button("btn-kill-zombies", "TERMINATE").on_click(
+                        components::danger_button("btn-kill-zombies", "Terminate").on_click(
                             cx.listener(move |this, _, _, cx| {
                                 on_action(this, DashAction::KillZombies);
                                 cx.notify();
@@ -281,44 +254,6 @@ pub fn render_dashboard<T: 'static>(
                     ),
             )
         })
-}
-
-fn rt_pill<T: 'static>(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    backend: RuntimeBackend,
-    cx: &mut Context<T>,
-    on_action: impl Fn(&mut T, DashAction) + Copy + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .px_3()
-        .py_1()
-        .rounded_lg()
-        .cursor_pointer()
-        .border_1()
-        .border_color(if active {
-            theme::accent_cyan()
-        } else {
-            theme::border_subtle()
-        })
-        .bg(if active {
-            theme::bg_elevated()
-        } else {
-            theme::bg_surface()
-        })
-        .text_xs()
-        .text_color(if active {
-            theme::text_primary()
-        } else {
-            theme::text_muted()
-        })
-        .on_click(cx.listener(move |this, _, _, cx| {
-            on_action(this, DashAction::SelectRuntime(backend));
-            cx.notify();
-        }))
-        .child(label)
 }
 
 trait DivExt {

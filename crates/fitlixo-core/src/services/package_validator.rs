@@ -6,12 +6,13 @@ pub struct PackageValidation {
     pub exe_name: Option<String>,
     pub has_microsoft_game_config: bool,
     pub dll_count: usize,
+    pub rpf_count: usize,
     pub is_valid: bool,
 }
 
-/// Generic Xbox Series GDK package validator:
-/// verifies that the selected directory contains an `.exe` entrypoint,
-/// `MicrosoftGame.config`, and sibling `.dll` files (not a lone executable).
+/// Validates the user's selected game folder:
+/// requires an `.exe` entrypoint alongside either `.rpf` archives / `pack/`,
+/// sibling `.dll` runtime files, or `MicrosoftGame.config` (no Microsoft GDK SDK needed).
 pub fn validate_package_dir(dir: &Path) -> PackageValidation {
     let resolved = if dir.is_file() {
         dir.parent()
@@ -22,8 +23,10 @@ pub fn validate_package_dir(dir: &Path) -> PackageValidation {
     };
 
     let has_microsoft_game_config = resolved.join("MicrosoftGame.config").exists();
+    let has_pack_dir = resolved.join("pack").is_dir();
     let mut exe_name: Option<String> = None;
     let mut dll_count = 0usize;
+    let mut rpf_count = 0usize;
 
     if let Ok(entries) = std::fs::read_dir(&resolved) {
         for entry in entries.flatten() {
@@ -36,17 +39,21 @@ pub fn validate_package_dir(dir: &Path) -> PackageValidation {
                     exe_name = p.file_name().and_then(|n| n.to_str()).map(str::to_string);
                 } else if ext.eq_ignore_ascii_case("dll") {
                     dll_count += 1;
+                } else if ext.eq_ignore_ascii_case("rpf") {
+                    rpf_count += 1;
                 }
             }
         }
     }
 
-    let is_valid = exe_name.is_some() && has_microsoft_game_config && dll_count >= 1;
+    let is_valid = exe_name.is_some()
+        && (has_microsoft_game_config || dll_count >= 1 || rpf_count >= 1 || has_pack_dir);
     PackageValidation {
         dir: resolved,
         exe_name,
         has_microsoft_game_config,
         dll_count,
+        rpf_count,
         is_valid,
     }
 }
