@@ -6,32 +6,37 @@ The fitlixo-studio runtime launcher + configuration studio: the retro-compilatio
 
 ## The Vendor Pipeline (the learned discipline)
 
-The Darner source is vendored at `D:\repos\external\Darner` (a clean clone).
-The clean-room patches (`patches/0001..0005+`) are EMBEDDED in the binary
-via `encrypted_blob.rs::EMBEDDED_PATCHES` (the `include_str!` at compile
-time). The provisioner (`provision_source_and_patches`) ALREADY handles
-the full pipeline: decrypt the source blob, apply the patch stack, build
-via Cargo, copy the binary to `bin_dir/darner.exe`. The user NEVER moves
-exes manually.
+The launcher NEVER compiles the Darner exe. The compilation is the
+PIPELINE's job (the CI release workflow OR the local build script that
+mirrors it deterministically).
 
-**When new patches are added:**
-1. Write the patch file in `patches/`.
-2. Add the `include_str!` entry to `EMBEDDED_PATCHES` in `encrypted_blob.rs`.
-3. `cargo build --release --workspace` — the patches are now embedded.
-4. The wizard Step 5 runs `provision_source_and_patches` which decrypts,
-   applies, builds, and copies — the user never touches a file.
+**The CI release pipeline** (`.github/workflows/release.yml`):
+1. Builds the launcher (fitlixo-studio.exe)
+2. Uses the launcher's CLI commands (--extract-blob, --seal-blob,
+   --wrap-blob-layer) to: extract the Darner source blob, apply the
+   patch stack, build the patched Darner via Cargo, seal it, and
+   wrap it with the keychain
+3. Packages everything into the release artifacts
 
-**When a patch fails to apply (the upstream moved):**
-- Rebase the patch content manually into the source using the Edit tool
-  (NEVER a script, NEVER a pipeline).
-- Update the patch file to match the new context lines.
+**The LOCAL build script** (`scripts/build-local-release.ps1`):
+Mirrors the CI release pipeline EXACTLY — the same steps, the same
+CLI commands, the same output. One command produces the local release:
+```powershell
+.\scripts\build-local-release.ps1
+```
+The output: `dist/fitlixo-studio.exe` + `dist/darner-patched.flx` (the
+encrypted patched runtime). The launcher uses the encrypted artifact
+via `darner_service.rs` (the download & decrypt path) — the wizard
+Step 5 deploys it to `bin_dir`.
 
-**The local testing pipeline:**
-- `cargo build --release --workspace` in fitlixo-studio → the release exe.
-- The wizard Step 5 runs the provisioner which handles the Darner build
-  from the embedded source + patches. The user clicks and it works.
-- No manual exe moves. No manual patch applies. The pipeline IS the
-  tooling.
+**The provisioner** (`provision_source_and_patches`): the RUNTIME stage
+— when the user runs Step 5, it downloads/decrypts the pre-built
+artifact OR compiles from the source (the "compile locally" option).
+The provisioner is the DEPLOYMENT path, not the BUILD path.
+
+**The retro_compile.rs**: the SERVICE layer — validates the norma,
+plans the GPU split, reports the DXC eliminations. It runs in the
+runtime and in the provisioner, not in the launcher's build.
 
 ## Git Discipline (HARD RULES)
 
