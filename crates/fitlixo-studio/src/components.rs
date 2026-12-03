@@ -1,0 +1,259 @@
+use fitlixo_core::domain::qr::{LIVEPIX_HANDLE, encode_livepix_matrix};
+use gpui::{
+    AnyElement, Bounds, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
+    PathBuilder, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
+    point, px, rgb,
+};
+
+use crate::theme;
+
+pub fn card() -> Div {
+    div()
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .rounded_xl()
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_3()
+}
+
+pub fn neon_card() -> Div {
+    div()
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_neon())
+        .rounded_xl()
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_3()
+}
+
+pub fn pill(label: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .px_2p5()
+        .py_0p5()
+        .rounded_full()
+        .border_1()
+        .border_color(color)
+        .text_xs()
+        .text_color(color)
+        .child(label.into())
+}
+
+pub fn primary_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id.into())
+        .px_4()
+        .py_2()
+        .rounded_lg()
+        .bg(theme::neon_button_gradient())
+        .text_color(theme::text_primary())
+        .text_sm()
+        .font_weight(gpui::FontWeight::BOLD)
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.75))
+        .child(label.into())
+}
+
+pub fn secondary_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id.into())
+        .px_3()
+        .py_1p5()
+        .rounded_lg()
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::border_cyan())
+        .text_color(theme::accent_cyan())
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::bg_surface()))
+        .active(|s| s.opacity(0.8))
+        .child(label.into())
+}
+
+pub fn danger_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id.into())
+        .px_3()
+        .py_1p5()
+        .rounded_lg()
+        .bg(theme::bg_elevated())
+        .border_1()
+        .border_color(theme::status_err())
+        .text_color(theme::status_err())
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.85))
+        .child(label.into())
+}
+
+pub fn five_star_badge(score: u8) -> Div {
+    let filled = score.min(5) as usize;
+    let stars: String = (0..5)
+        .map(|i| if i < filled { '★' } else { '☆' })
+        .collect();
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_sm()
+        .text_color(theme::accent_gold())
+        .child(stars)
+}
+
+pub fn retro_sun_canvas(width_px: f32, height_px: f32) -> AnyElement {
+    canvas(
+        |_bounds, _window, _cx| {},
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
+            let cx_pt = bounds.origin.x + bounds.size.width * 0.5;
+            let cy_pt = bounds.origin.y + bounds.size.height * 0.62;
+            let r = bounds.size.height * 0.42;
+
+            let bands = 6;
+            for i in 0..bands {
+                let t = i as f32 / bands as f32;
+                let y_top = cy_pt - r + r * 2.0 * t * 0.85;
+                let band_h = (r * 2.0 / bands as f32) * (0.85 - t * 0.35);
+                let dy = f32::from((y_top - cy_pt).abs());
+                let rf = f32::from(r);
+                let half_w = if dy < rf {
+                    px((rf * rf - dy * dy).sqrt())
+                } else {
+                    px(0.0)
+                };
+                if half_w > px(1.0) {
+                    let mut builder = PathBuilder::fill();
+                    builder.move_to(point(cx_pt - half_w, y_top));
+                    builder.line_to(point(cx_pt + half_w, y_top));
+                    builder.line_to(point(cx_pt + half_w, y_top + band_h));
+                    builder.line_to(point(cx_pt - half_w, y_top + band_h));
+                    builder.close();
+                    if let Ok(path) = builder.build() {
+                        let color = if i < 2 {
+                            theme::accent_gold()
+                        } else if i < 4 {
+                            theme::accent_orange()
+                        } else {
+                            theme::accent_magenta()
+                        };
+                        window.paint_path(path, color);
+                    }
+                }
+            }
+        },
+    )
+    .w(px(width_px))
+    .h(px(height_px))
+    .into_any_element()
+}
+
+/// Optional, non-gating LivePix community support QR card painted natively on GPU.
+pub fn livepix_qr_card(size_px: f32) -> Div {
+    let matrix = encode_livepix_matrix();
+    let n = matrix.len();
+    let qr_canvas = canvas(
+        |_bounds, _window, _cx| {},
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
+            let quiet = 2.0f32;
+            let total_mods = n as f32 + quiet * 2.0;
+            let mod_px = f32::from(bounds.size.width) / total_mods;
+            let dark_color: gpui::Hsla = rgb(0x0A0714).into();
+
+            for (y, row) in matrix.iter().enumerate() {
+                for (x, &dark) in row.iter().enumerate() {
+                    if dark {
+                        let x0 = bounds.origin.x + px((x as f32 + quiet) * mod_px);
+                        let y0 = bounds.origin.y + px((y as f32 + quiet) * mod_px);
+                        let mut b = PathBuilder::fill();
+                        b.move_to(point(x0, y0));
+                        b.line_to(point(x0 + px(mod_px + 0.3), y0));
+                        b.line_to(point(x0 + px(mod_px + 0.3), y0 + px(mod_px + 0.3)));
+                        b.line_to(point(x0, y0 + px(mod_px + 0.3)));
+                        b.close();
+                        if let Ok(p) = b.build() {
+                            window.paint_path(p, dark_color);
+                        }
+                    }
+                }
+            }
+        },
+    )
+    .w(px(size_px))
+    .h(px(size_px))
+    .bg(gpui::white())
+    .rounded_md();
+
+    div()
+        .p_2p5()
+        .rounded_xl()
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(theme::border_neon())
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1p5()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme::accent_gold())
+                .child("SUPPORT (OPTIONAL)"),
+        )
+        .child(qr_canvas)
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::accent_cyan())
+                .child(format!("LivePix {LIVEPIX_HANDLE}")),
+        )
+}
+
+pub fn nav_tab<T: 'static>(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn(&mut T, &gpui::ClickEvent, &mut Window, &mut Context<T>) + 'static,
+    cx: &mut Context<T>,
+) -> gpui::Stateful<Div> {
+    let base = div()
+        .id(id.into())
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .cursor_pointer()
+        .text_sm()
+        .font_weight(if active {
+            gpui::FontWeight::BOLD
+        } else {
+            gpui::FontWeight::MEDIUM
+        });
+
+    let styled = if active {
+        base.bg(theme::bg_elevated())
+            .border_1()
+            .border_color(theme::border_neon())
+            .text_color(theme::text_primary())
+    } else {
+        base.text_color(theme::text_muted())
+            .hover(|s| s.bg(theme::bg_card()).text_color(theme::text_primary()))
+    };
+
+    styled.on_click(cx.listener(on_click)).child(label.into())
+}
