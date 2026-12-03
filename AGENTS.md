@@ -4,6 +4,36 @@
 
 The fitlixo-studio runtime launcher + configuration studio: the retro-compilation of shaders as normas, the dual-GPU heterogeneous pre-process pipeline (the primary = the game, the secondary = the entire pre-processing), the BCPack depack via CUDA, the NVENC/AV1 video decode, and the OptiX BVH — all replacing the DXC/DXIL compiler dependency. The integrated runtime is the vendored Darner with our clean-room patches (0001..0005+).
 
+## The Vendor Pipeline (the learned discipline)
+
+The Darner source is vendored at `D:\repos\external\Darner` (a clean clone).
+The clean-room patches (`patches/0001..0005+`) MUST be applied to it before
+any local release build. The pipeline:
+
+1. The Darner clone at `D:\repos\external\Darner` (the clean `main` branch).
+2. Apply the patches IN ORDER: `git apply patches/0001*.patch 0002*.patch ...`
+   — when a patch fails to apply (the upstream moved), rebase the patch
+   content manually into the source (the Edit tool, never a script).
+3. `cargo build --release -p darner` in the Darner tree → the patched
+   `darner.exe` at `target/release/darner.exe`.
+4. Copy the patched `darner.exe` into the fitlixo-studio's expected
+   runtime path (the `darner_dir` from the lockfile, default
+   `<cache_root>/bin/darner.exe`).
+5. THEN `cargo build --release --workspace` in fitlixo-studio → the
+   release exe.
+
+**The release exe does NOT automatically apply the patches** — the CI
+pipeline (`.github/workflows/release.yml`) does it for the official
+releases, but for LOCAL testing the patches must be applied and the
+Darner built manually. This is the learned lesson from the first test
+round: the exe ran the UNPATCHED Darner because the patches were
+written but never applied to the local clone.
+
+**The fix for the pipeline**: the CI release workflow applies the
+patches, builds the patched Darner, encrypts it (the AES+RSA scheme),
+and packages it as the release artifact. For local testing: apply the
+patches, build, copy, then build fitlixo.
+
 ## Git Discipline (HARD RULES)
 
 - **NEVER open a PR without compiling AND testing everything locally first.** The user tests the release exe BEFORE any push, any PR, any merge. The sequence is ALWAYS: build → test → the user tests → the greenlit → THEN push/PR/merge.
