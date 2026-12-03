@@ -84,6 +84,17 @@ Copy-Item certs\fitlixo-root.cer dist\fitlixo-root.cer -ErrorAction SilentlyCont
 Copy-Item certs\fitlixo-master.json dist\fitlixo-master.local.json
 Copy-Item certs\keychain.json dist\keychain.local.json
 
+# Stamp the build marker: the launcher reads this at startup and
+# auto-selects the Local artifact source (the dev-privileged build).
+$marker = @{
+    build_type = "local_release"
+    built_utc = (Get-Date -AsUTC).ToString("o")
+    cert_variant = "local"
+    keychain_epoch = 1
+}
+$marker | ConvertTo-Json -Indent 2 | Set-Content dist\build-marker.json -Encoding utf8
+Write-Host "[+] Build marker stamped: dist\build-marker.json"
+
 Write-Host ""
 Write-Host "=== LOCAL RELEASE READY ===" -ForegroundColor Green
 Write-Host "dist\fitlixo-studio.exe    — the launcher"
