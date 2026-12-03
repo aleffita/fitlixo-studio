@@ -26,7 +26,7 @@ struct FitLixoStudioApp {
 }
 
 impl FitLixoStudioApp {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new_with_tab(initial_tab: NavSection, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -46,9 +46,9 @@ impl FitLixoStudioApp {
         })
         .detach();
 
-        Self {
-            state: AppState::new(),
-        }
+        let mut state = AppState::new();
+        state.active_tab = initial_tab;
+        Self { state }
     }
 
     fn handle_dash(&mut self, action: DashAction) {
@@ -343,7 +343,7 @@ fn main() {
             env!("CARGO_PKG_VERSION")
         );
         println!(
-            "Usage: fitlixo-studio.exe [--version | --help | --check-update | --overlay | --emit-qr-svg <path>]"
+            "Usage: fitlixo-studio.exe [--version | --help | --check-update | --overlay | --tab <dashboard|onboarding|config|updates|tools> | --emit-qr-svg <path>]"
         );
         return;
     }
@@ -381,7 +381,19 @@ fn main() {
         return;
     }
 
-    Application::new().run(|cx: &mut App| {
+    let initial_tab = if let Some(pos) = args.iter().position(|a| a == "--tab") {
+        match args.get(pos + 1).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("onboarding") => NavSection::Onboarding,
+            Some("config") => NavSection::Config,
+            Some("updates") => NavSection::Updates,
+            Some("tools") => NavSection::Tools,
+            _ => NavSection::Dashboard,
+        }
+    } else {
+        NavSection::Dashboard
+    };
+
+    Application::new().run(move |cx: &mut App| {
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -393,9 +405,13 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("FitLixo Studio — Xbox Runtime Launcher".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
-            |_, cx| cx.new(FitLixoStudioApp::new),
+            |_, cx| cx.new(|cx| FitLixoStudioApp::new_with_tab(initial_tab, cx)),
         )
         .expect("Failed to open FitLixo Studio window");
     });
