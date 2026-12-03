@@ -1,5 +1,15 @@
 {
   "format": "FITLIXO_BOOT_KEYCHAIN_V1",
   "issuer": "fitlixo",
-  "epochs": []
+  "epochs": [
+    {
+      "epoch": 1,
+      "release_tag": "local-20261203-125446",
+      "created_utc": "2026-12-03T15:54:46.413379600+00:00",
+      "prev_link_sha256": "768285d4bbe860552cdd3cefb51f81f54f7512e3e8b3713646ffb409d3e4eb2f",
+      "nonce_hex": "9d1ad04b4d0752bf7c9dba60",
+      "wrapped_kek_hex": "5f6799cf6b79b151a326e63e3b85ed94bb458be8a12f920840748d6454f90b412e62b9ef1897cea6a917ddebc3b3075b",
+      "link_sha256": "9a48ee90df54e777a131a874852f6d4f33a3ea8b0e3495956277dc1479c016c5"
+    }
+  ]
 }
