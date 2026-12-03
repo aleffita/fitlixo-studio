@@ -105,9 +105,7 @@ pub fn danger_button(
 
 pub fn five_star_badge(score: u8) -> Div {
     let filled = score.min(5) as usize;
-    let stars: String = (0..5)
-        .map(|i| if i < filled { '★' } else { '☆' })
-        .collect();
+    let stars: String = (0..5).map(|i| if i < filled { '★' } else { '☆' }).collect();
     div()
         .flex()
         .items_center()

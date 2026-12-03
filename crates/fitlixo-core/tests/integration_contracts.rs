@@ -14,22 +14,65 @@ fn contract_git_clone_fetch_rebase_and_conflict_abort() {
     let seed = base.join("seed");
     let client = base.join("client");
 
-    assert!(Command::new("git").args(["init", "--bare", "-b", "main"]).arg(&bare).status().unwrap().success());
-    assert!(Command::new("git").arg("clone").arg(&bare).arg(&seed).status().unwrap().success());
-    let _ = Command::new("git").arg("-C").arg(&seed).args(["config", "user.name", "Test"]).status();
-    let _ = Command::new("git").arg("-C").arg(&seed).args(["config", "user.email", "test@local"]).status();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare", "-b", "main"])
+            .arg(&bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .arg("clone")
+            .arg(&bare)
+            .arg(&seed)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&seed)
+        .args(["config", "user.name", "Test"])
+        .status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&seed)
+        .args(["config", "user.email", "test@local"])
+        .status();
     std::fs::write(seed.join("README.md"), b"v1\n").unwrap();
-    let _ = Command::new("git").arg("-C").arg(&seed).args(["add", "."]).status();
-    let _ = Command::new("git").arg("-C").arg(&seed).args(["commit", "-m", "init"]).status();
-    let _ = Command::new("git").arg("-C").arg(&seed).args(["push", "-u", "origin", "main"]).status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&seed)
+        .args(["add", "."])
+        .status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&seed)
+        .args(["commit", "-m", "init"])
+        .status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&seed)
+        .args(["push", "-u", "origin", "main"])
+        .status();
 
     let exec = OsCommandExecutor;
     git_service::clone_with_mirrors(&exec, &bare.display().to_string(), &[], &client).unwrap();
 
     // Advance upstream
     std::fs::write(seed.join("README.md"), b"v2\n").unwrap();
-    let _ = Command::new("git").arg("-C").arg(&seed).args(["commit", "-am", "v2"]).status();
-    let _ = Command::new("git").arg("-C").arg(&seed).args(["push"]).status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&seed)
+        .args(["commit", "-am", "v2"])
+        .status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&seed)
+        .args(["push"])
+        .status();
 
     let status = git_service::fetch_and_compare(&exec, &client).unwrap();
     assert_eq!(status.commits_behind, 1);
@@ -38,14 +81,34 @@ fn contract_git_clone_fetch_rebase_and_conflict_abort() {
     assert!(msg.contains("Fast-forwarded"));
 
     // Create a conflict and verify rebase auto-aborts cleanly
-    let _ = Command::new("git").arg("-C").arg(&client).args(["config", "user.name", "Client"]).status();
-    let _ = Command::new("git").arg("-C").arg(&client).args(["config", "user.email", "c@local"]).status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&client)
+        .args(["config", "user.name", "Client"])
+        .status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&client)
+        .args(["config", "user.email", "c@local"])
+        .status();
     std::fs::write(client.join("README.md"), b"client-conflict\n").unwrap();
-    let _ = Command::new("git").arg("-C").arg(&client).args(["commit", "-am", "client"]).status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&client)
+        .args(["commit", "-am", "client"])
+        .status();
 
     std::fs::write(seed.join("README.md"), b"upstream-conflict\n").unwrap();
-    let _ = Command::new("git").arg("-C").arg(&seed).args(["commit", "-am", "upstream"]).status();
-    let _ = Command::new("git").arg("-C").arg(&seed).args(["push"]).status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&seed)
+        .args(["commit", "-am", "upstream"])
+        .status();
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&seed)
+        .args(["push"])
+        .status();
 
     let err = git_service::update_repo(&exec, &client, true).unwrap_err();
     assert!(err.contains("aborted cleanly"));
@@ -67,7 +130,10 @@ fn contract_saves_backup_and_non_destructive_migration() {
     let backup = saves_manager::migrate_saves(&src, &dst).unwrap();
     assert!(backup.is_some());
     assert_eq!(std::fs::read(dst.join("slot0.sav")).unwrap(), b"new-save");
-    assert_eq!(std::fs::read(backup.unwrap().join("slot0.sav")).unwrap(), b"old-save");
+    assert_eq!(
+        std::fs::read(backup.unwrap().join("slot0.sav")).unwrap(),
+        b"old-save"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }

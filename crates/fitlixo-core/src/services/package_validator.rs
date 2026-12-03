@@ -14,7 +14,9 @@ pub struct PackageValidation {
 /// `MicrosoftGame.config`, and sibling `.dll` files (not a lone executable).
 pub fn validate_package_dir(dir: &Path) -> PackageValidation {
     let resolved = if dir.is_file() {
-        dir.parent().map(Path::to_path_buf).unwrap_or_else(|| dir.to_path_buf())
+        dir.parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dir.to_path_buf())
     } else {
         dir.to_path_buf()
     };
@@ -66,7 +68,9 @@ pub fn check_nvidia_dxcache() -> Option<DxCacheStatus> {
     if let Ok(entries) = std::fs::read_dir(&cache_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("nvph"))
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("nvph"))
                 && let Ok(meta) = entry.metadata()
             {
                 largest = largest.max(meta.len());

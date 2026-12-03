@@ -35,8 +35,11 @@ if (-not $SignTool) {
     throw "signtool.exe (x64) not found in Windows Kits 10."
 }
 
-$SecurePass = ConvertTo-SecureString -String $Password -AsPlainText -Force
-$Cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($PfxPath, $SecurePass)
+$Cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+    $PfxPath,
+    $Password,
+    [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet
+)
 
 foreach ($File in $Files) {
     if (-not (Test-Path $File)) {

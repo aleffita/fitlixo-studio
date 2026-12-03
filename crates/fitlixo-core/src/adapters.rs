@@ -7,13 +7,20 @@ use crate::ports::{CommandExecutor, CommandOutput};
 pub struct OsCommandExecutor;
 
 impl CommandExecutor for OsCommandExecutor {
-    fn run(&self, program: &str, args: &[&str], cwd: Option<&Path>) -> Result<CommandOutput, String> {
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+    ) -> Result<CommandOutput, String> {
         let mut cmd = Command::new(program);
         cmd.args(args);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        let out = cmd.output().map_err(|e| format!("Failed to spawn {program}: {e}"))?;
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to spawn {program}: {e}"))?;
         Ok(CommandOutput {
             success: out.status.success(),
             code: out.status.code().unwrap_or(-1),

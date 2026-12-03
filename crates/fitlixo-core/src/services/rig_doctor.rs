@@ -96,7 +96,11 @@ fn detect_windows_build(exec: &dyn CommandExecutor) -> u32 {
     {
         if let Ok(out) = exec.run(
             "powershell",
-            &["-NoProfile", "-Command", "[System.Environment]::OSVersion.Version.Build"],
+            &[
+                "-NoProfile",
+                "-Command",
+                "[System.Environment]::OSVersion.Version.Build",
+            ],
             None,
         ) {
             return out.stdout.trim().parse::<u32>().unwrap_or(0);

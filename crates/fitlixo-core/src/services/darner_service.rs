@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-pub const DARNER_RELEASES_API: &str = "https://api.github.com/repos/tyr0nsur/Darner/releases/latest";
+pub const DARNER_RELEASES_API: &str =
+    "https://api.github.com/repos/tyr0nsur/Darner/releases/latest";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DarnerReleaseAsset {
@@ -34,7 +35,9 @@ pub fn check_darner_status(darner_exe: &Path) -> DarnerSdkStatus {
         .join("fidelityfx")
         .join("amd_fidelityfx_framegeneration_dx12.dll")
         .exists()
-        || parent.join("amd_fidelityfx_framegeneration_dx12.dll").exists();
+        || parent
+            .join("amd_fidelityfx_framegeneration_dx12.dll")
+            .exists();
 
     DarnerSdkStatus {
         darner_exe_present,

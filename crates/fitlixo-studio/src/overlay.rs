@@ -54,7 +54,11 @@ impl Render for CompanionOverlay {
                         "GPU: {} ({} MiB)  |  CUDA UVA: {}",
                         self.state.rig.cuda_uma.gpu_name,
                         self.state.rig.cuda_uma.vram_mb,
-                        if self.state.rig.cuda_uma.uva_interop_eligible { "READY" } else { "OFF" }
+                        if self.state.rig.cuda_uma.uva_interop_eligible {
+                            "READY"
+                        } else {
+                            "OFF"
+                        }
                     )),
             )
             .child(
@@ -68,7 +72,8 @@ impl Render for CompanionOverlay {
                             format!("FPS Cap: {}", self.state.f1_settings.get("DARNER_MENU_FPS")),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.cycle_f1_setting("DARNER_MENU_FPS", &["none", "120", "60", "30"]);
+                            this.state
+                                .cycle_f1_setting("DARNER_MENU_FPS", &["none", "120", "60", "30"]);
                             cx.notify();
                         })),
                     )
@@ -80,7 +85,14 @@ impl Render for CompanionOverlay {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.cycle_f1_setting(
                                 "DARNER_MENU_DLSS",
-                                &["quality", "balanced", "performance", "ultraperformance", "dlaa", "off"],
+                                &[
+                                    "quality",
+                                    "balanced",
+                                    "performance",
+                                    "ultraperformance",
+                                    "dlaa",
+                                    "off",
+                                ],
                             );
                             cx.notify();
                         })),
@@ -91,7 +103,10 @@ impl Render for CompanionOverlay {
                             format!("FG: {}", self.state.f1_settings.get("DARNER_MENU_FRAMEGEN")),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.cycle_f1_setting("DARNER_MENU_FRAMEGEN", &["off", "2", "3", "4", "5", "6"]);
+                            this.state.cycle_f1_setting(
+                                "DARNER_MENU_FRAMEGEN",
+                                &["off", "2", "3", "4", "5", "6"],
+                            );
                             cx.notify();
                         })),
                     ),
@@ -102,18 +117,18 @@ impl Render for CompanionOverlay {
                     .gap_2()
                     .mt_2()
                     .child(
-                        components::primary_button("ov-bkp", "Backup Saves")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        components::primary_button("ov-bkp", "Backup Saves").on_click(cx.listener(
+                            |this, _, _, cx| {
                                 this.state.backup_saves_now();
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     )
-                    .child(
-                        components::danger_button("ov-close", "Close HUD")
-                            .on_click(|_, window, _| {
-                                window.remove_window();
-                            }),
-                    ),
+                    .child(components::danger_button("ov-close", "Close HUD").on_click(
+                        |_, window, _| {
+                            window.remove_window();
+                        },
+                    )),
             )
     }
 }
