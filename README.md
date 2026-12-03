@@ -2,7 +2,7 @@
 
 # FITLIXO STUDIO
 
-**Synthwave GPUI Desktop Launcher, Auto-Updater & Cross-Platform CLI (`fitlixo`) for Xbox Series X|S PC Runtimes**
+**GPU-Accelerated Desktop Launcher, Configuration Studio & CLI (`fitlixo`) for Direct3D 12 PC Runtime Execution**
 
 [![CI](https://github.com/aleffita/fitlixo-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/aleffita/fitlixo-studio/actions/workflows/ci.yml)
 [![Release](https://github.com/aleffita/fitlixo-studio/actions/workflows/release.yml/badge.svg)](https://github.com/aleffita/fitlixo-studio/actions/workflows/release.yml)
@@ -13,56 +13,55 @@
 
 ---
 
-> **Clean-Room Notice:** This repository contains **zero** game files, **zero** proprietary SDK binaries, and **zero** third-party runtime code. You must supply your own legally dumped Xbox Series X|S package (`MicrosoftGame.config` + `.exe` + sibling `.dll`s).
+> **Package Requirement:** FitLixo Studio includes no third-party application binaries or proprietary runtime assets. Point the setup wizard to your own valid local package folder (`MicrosoftGame.config` + `.exe` + runtime libraries).
 
-## Quick Install (Windows PowerShell, Direct .exe, or WinGet)
+## Quick Install (Windows PowerShell, Release `.exe`, or WinGet)
 
-Run the integrated repository bootstrapper in PowerShell (auto-downloads & verifies the signed release artifacts + registers `fitlixo` / `fitlixo-gui` in `PATH`):
+Run the integrated repository installer in PowerShell (downloads and verifies signed release binaries against `SHA256SUMS.txt` and registers `fitlixo` / `fitlixo-gui` in `PATH`):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/aleffita/fitlixo-studio/main/scripts/fitlixo-studio.ps1 | iex"
 ```
 
-Or install directly from [GitHub Releases](https://github.com/aleffita/fitlixo-studio/releases/latest) (`fitlixo-studio.exe`) or WinGet (`winget install fitlixo.FitLixoStudio` / release `fitlixo-studio-winget-manifests.zip`).
+You can also download `fitlixo-studio.exe` directly from [GitHub Releases](https://github.com/aleffita/fitlixo-studio/releases/latest) or install with WinGet using the published manifest package (`fitlixo-studio-winget-manifests.zip` / `winget install fitlixo.FitLixoStudio`).
 
 After setup, `fitlixo` is available globally in any terminal (`fitlixo`, `fitlixo-gui`, `fitlixo status`, `fitlixo play`).
 
-## Why FitLixo Studio?
+## Core Capabilities
 
 | Feature | What It Does |
 |---|---|
-| **Zero-External-Vendor Vaults** | Encrypted self-contained source vaults (`assets/darner_source.flx`, `assets/xmem_source.flx`) + Boot Chain of Trust (`certs/keychain.json`) eliminating external upstream drift. |
-| **Typed IPC Telemetry Hooks** | Direct loopback NDJSON hooks (`FITLIXO_TELEMETRY_ADDR`) for live shader translation, pipeline warming, and runtime session state — zero CLI stdout scraping. |
-| **9-Page F1 Config Studio** | Visual editor for all 9 Darner F1 settings pages, 6 presets (`UltraPerformance`..`Max`), and `bindings.ini` — synced live to `darner-settings.txt`. |
-| **Clean-Room `--overlay` HUD** | Lightweight, transparent always-on-top GPUI Companion HUD with live GPU/CUDA telemetry & quick toggles. |
-| **Lyapunov & CUDA UVA Doctor** | Probes `nvcuda.dll` / `nvidia-smi` Compute Capability, Windows Commit headroom, DXCache 4 GB limit, and computes safe `DARNER_PIPELINE_WORKERS` + `KEEP_FREE`. |
-| **O(1) Smart Boot Lock** | Certifies `prep-manifest.json` via `ROBDD` + `EngramFingerprint` so unchanged builds skip redundant 20-minute shader precompiles. |
-| **fitlixo Self-Signed PKI** | Every release is Authenticode-signed and verified against `SHA256SUMS.txt` and `certs/fitlixo-master.json`. |
+| **Self-Contained Encrypted Vaults** | Bundles signed runtime archives and release updates (`certs/fitlixo-master.json` -> `certs/keychain.json`) with zero reliance on external upstream repositories. |
+| **Live Telemetry IPC** | Connects directly to the running runtime over local loopback IPC (`FITLIXO_TELEMETRY_ADDR`) for shader progress and live state updates without brittle text scraping. |
+| **Complete Configuration Studio** | Multi-page visual configurator (`720p`, `1080p`, `1080p→1440p`, `1440p`, `4K`, graphics presets, upscalers, frame generation, lighting, memory, HUD, controls, and tuning) with hover explanations and EN / PT-BR localization. |
+| **Isolated Storage & Cache Routing** | Separates your package folder from your runtime binaries, SDKs, shader caches, and telemetry logs across any local SSD volume. |
+| **Smart Shader Persistence** | Indexes container metadata locally and preserves compiled shaders across runtime updates so startup remains fast without redundant 30-minute recompiles. |
+| **Release Signing & Key Rotation** | Signs executables and installer scripts via fitlixo PKI with forward envelope key rotation on every release. |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    GUI["fitlixo-studio (GPUI 0.2.2 + --overlay)"] --> CORE["fitlixo-core (Hexagonal, #!forbid unsafe)"]
-    PS["fitlixo-studio.ps1 (PowerShell)"] --> LOCK["~/.fitlixo/fitlixo.lock.json v2"]
-    SH["fitlixo-studio.sh (Bash)"] --> LOCK
+    GUI["fitlixo-studio (Desktop UI & Quick HUD)"] --> CORE["fitlixo-core (Domain & Services)"]
+    PS["scripts/fitlixo-studio.ps1"] --> LOCK["~/.fitlixo/fitlixo.lock.json v2"]
+    SH["scripts/fitlixo-studio.sh"] --> LOCK
     CORE --> LOCK
     CORE --> F1["darner-settings.txt + bindings.ini"]
-    CORE --> RT["Darner / XMem / SourceLayer"]
+    CORE --> IPC["Loopback IPC <-> Integrated Runtime"]
 ```
 
-## 4-Tier Testing Pyramid
+## Verification Suite
 
-- **Tier 1 (Unit & Algebraic)**: Lyapunov stability, ROBDD algebraic laws, 3-prime Engram, O(1) `PrepManifest`, QR matrix, F1 presets (`cargo test -p fitlixo-core --lib`).
-- **Tier 2 (Contract Integration)**: Real temporary bare Git repos (fetch/rebase/conflict-abort), saves backup/migration, `SHA256SUMS.txt` tamper rejection (`cargo test --test integration_contracts`).
-- **Tier 3 (CLI E2E)**: PowerShell (`tests/Test-PsCli.ps1`) and Bash (`tests/test_bash_cli.sh`) in isolated `FITLIXO_HOME`.
-- **Tier 4 (Binary, PKI & Clean-Room)**: `tests/Test-ReleaseE2E.ps1`, `tests/Test-CleanRoom.ps1`, and `winget validate`.
+- **Unit & Algebraic Contracts**: `cargo test -p fitlixo-core --lib`
+- **Integration Contracts**: `cargo test --test integration_contracts`
+- **CLI E2E**: `tests/Test-PsCli.ps1` and `tests/test_bash_cli.sh`
+- **Package & Integrity Audit**: `tests/Test-CleanRoom.ps1` and `winget validate`
 
 ---
 
 ## Community Support (Optional, Zero Gates)
 
-FitLixo Studio is 100% free, open-source, and has **zero** paywalls or gates. If it saved you hours of setup and troubleshooting, you can optionally support development via LivePix:
+FitLixo Studio is free, open-source, and has zero paywalls or feature gates. If it helped simplify your setup:
 
 <p align="center">
   <a href="https://livepix.gg/aleffita">

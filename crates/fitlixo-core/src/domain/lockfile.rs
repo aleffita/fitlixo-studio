@@ -162,12 +162,18 @@ fn default_build_cache_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("fitlixo-build"))
 }
 
+fn default_ui_lang() -> String {
+    "en".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FitLixoLockfile {
     pub schema_version: u32,
     pub studio_version: String,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default = "default_ui_lang")]
+    pub ui_lang: String,
     pub active_runtime: RuntimeBackend,
     pub package_dir: Option<PathBuf>,
     pub package_exe_name: String,
@@ -212,6 +218,7 @@ impl FitLixoLockfile {
             schema_version: LOCKFILE_SCHEMA_VERSION,
             studio_version: env!("CARGO_PKG_VERSION").to_string(),
             onboarding_completed: false,
+            ui_lang: default_ui_lang(),
             active_runtime: RuntimeBackend::Darner,
             package_dir: None,
             package_exe_name: String::new(),
@@ -358,7 +365,7 @@ mod tests {
 
         let mut bound = FitLixoLockfile::new_default();
         bound.bind_runtime_under_game_dir(Path::new(r"D:\Games\MyTitle"));
-        let expected_rt = PathBuf::from(r"D:\Games\MyTitle\fitlixo-cache");
+        let expected_rt = Path::new(r"D:\Games\MyTitle").join("fitlixo-cache");
         assert_eq!(bound.runtime_root(), expected_rt);
         assert_eq!(bound.darner.darner_dir, expected_rt.join("bin"));
         assert_eq!(bound.darner.darner_home, Some(expected_rt.join("home")));
@@ -375,7 +382,7 @@ mod tests {
         assert_eq!(bound.runtime_root(), PathBuf::from(r"Z:\FastSsdCache"));
         assert_eq!(
             bound.darner.darner_home,
-            Some(PathBuf::from(r"Z:\FastSsdCache\home"))
+            Some(Path::new(r"Z:\FastSsdCache").join("home"))
         );
 
         std::fs::remove_dir_all(&dir).unwrap();

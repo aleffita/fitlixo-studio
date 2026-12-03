@@ -9,6 +9,8 @@ use crate::theme;
 
 pub fn card() -> Div {
     div()
+        .w_full()
+        .min_w_0()
         .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_subtle())
@@ -21,6 +23,8 @@ pub fn card() -> Div {
 
 pub fn neon_card() -> Div {
     div()
+        .w_full()
+        .min_w_0()
         .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_neon())
@@ -137,10 +141,10 @@ pub fn disabled_button(
         .child(label.into())
 }
 
-/// Tactile horizontal segmented selector bar where every choice is directly selectable.
-pub fn segmented_selector<T: 'static, V: Clone + PartialEq + 'static>(
+/// Tactile horizontal segmented selector bar with optional per-option hover tooltips.
+pub fn segmented_selector_with_tips<T: 'static, V: Clone + PartialEq + 'static>(
     id_prefix: &'static str,
-    options: &[(String, V)],
+    options: &[(String, V, Option<String>)],
     current: &V,
     cx: &mut Context<T>,
     on_select: impl Fn(&mut T, V, &mut Context<T>) + Copy + 'static,
@@ -155,33 +159,57 @@ pub fn segmented_selector<T: 'static, V: Clone + PartialEq + 'static>(
         .flex_wrap()
         .items_center()
         .gap_0p5()
-        .children(options.iter().enumerate().map(|(idx, (label, value))| {
-            let active = value == current;
-            let val = value.clone();
-            let base = div()
-                .id(SharedString::from(format!("{id_prefix}-{idx}")))
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .text_xs()
-                .cursor_pointer();
-            let styled = if active {
-                base.bg(theme::bg_elevated())
-                    .border_1()
-                    .border_color(theme::accent_cyan())
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(theme::text_primary())
-            } else {
-                base.text_color(theme::text_muted())
-                    .hover(|s| s.bg(theme::bg_surface()).text_color(theme::text_primary()))
-            };
-            styled
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    on_select(this, val.clone(), cx);
-                    cx.notify();
-                }))
-                .child(label.clone())
-        }))
+        .children(
+            options
+                .iter()
+                .enumerate()
+                .map(|(idx, (label, value, tip))| {
+                    let active = value == current;
+                    let val = value.clone();
+                    let base = div()
+                        .id(SharedString::from(format!("{id_prefix}-{idx}")))
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .text_xs()
+                        .cursor_pointer();
+                    let styled = if active {
+                        base.bg(theme::bg_elevated())
+                            .border_1()
+                            .border_color(theme::accent_cyan())
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme::text_primary())
+                    } else {
+                        base.text_color(theme::text_muted())
+                            .hover(|s| s.bg(theme::bg_surface()).text_color(theme::text_primary()))
+                    };
+                    let mut item = styled
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            on_select(this, val.clone(), cx);
+                            cx.notify();
+                        }))
+                        .child(label.clone());
+                    if let Some(tip_text) = tip {
+                        item = item.tooltip(crate::i18n::make_tooltip(tip_text.clone()));
+                    }
+                    item
+                }),
+        )
+}
+
+/// Tactile horizontal segmented selector bar where every choice is directly selectable.
+pub fn segmented_selector<T: 'static, V: Clone + PartialEq + 'static>(
+    id_prefix: &'static str,
+    options: &[(String, V)],
+    current: &V,
+    cx: &mut Context<T>,
+    on_select: impl Fn(&mut T, V, &mut Context<T>) + Copy + 'static,
+) -> Div {
+    let lifted: Vec<(String, V, Option<String>)> = options
+        .iter()
+        .map(|(l, v)| (l.clone(), v.clone(), None))
+        .collect();
+    segmented_selector_with_tips(id_prefix, &lifted, current, cx, on_select)
 }
 
 /// Real sliding capsule toggle switch row.
@@ -634,12 +662,13 @@ pub fn status_badge_row(title: &str, detail: &str, ready: bool) -> Div {
 pub fn two_col_row(left: impl IntoElement, right: impl IntoElement) -> Div {
     div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_row()
         .items_start()
-        .gap_2p5()
-        .child(div().flex_1().min_w_0().child(left))
-        .child(div().flex_1().min_w_0().child(right))
+        .gap_3()
+        .child(div().flex_1().min_w_0().overflow_hidden().child(left))
+        .child(div().flex_1().min_w_0().overflow_hidden().child(right))
 }
 
 pub fn nav_tab<T: 'static>(

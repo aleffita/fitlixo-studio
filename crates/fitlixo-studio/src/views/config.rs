@@ -38,7 +38,7 @@ fn switch_setting<T: 'static>(
     } else {
         desc.to_string()
     };
-    components::switch_control(
+    let mut sw = components::switch_control(
         gpui::SharedString::from(format!("f1-sw-{key}")),
         label.to_string(),
         mod_tag,
@@ -47,7 +47,12 @@ fn switch_setting<T: 'static>(
         move |this, _| {
             on_action(this, ConfigAction::SetF1(key, next_val.to_string()));
         },
-    )
+    );
+    let tip = crate::i18n::setting_tooltip(state.ui_lang, key);
+    if !tip.is_empty() {
+        sw = sw.tooltip(crate::i18n::make_tooltip(tip));
+    }
+    sw
 }
 
 fn segmented_setting<T: 'static>(
@@ -57,10 +62,22 @@ fn segmented_setting<T: 'static>(
     options: Vec<(String, String)>,
     cx: &mut Context<T>,
     on_action: impl Fn(&mut T, ConfigAction) + Copy + 'static,
-) -> gpui::Div {
+) -> gpui::Stateful<gpui::Div> {
     let cur = state.f1_settings.get(key).to_string();
     let modified = state.f1_settings.is_modified(key);
-    div()
+    let lang = state.ui_lang;
+    let tip = crate::i18n::setting_tooltip(lang, key);
+    let opts_with_tips: Vec<(String, String, Option<String>)> = options
+        .into_iter()
+        .map(|(lbl, val)| {
+            let opt_tip = crate::i18n::option_tooltip(lang, key, &val).map(str::to_string);
+            (lbl, val, opt_tip)
+        })
+        .collect();
+    let mut row = div()
+        .id(gpui::SharedString::from(format!("cfg-row-{key}")))
+        .w_full()
+        .min_w_0()
         .p_2p5()
         .rounded_lg()
         .bg(theme::bg_surface())
@@ -76,20 +93,26 @@ fn segmented_setting<T: 'static>(
         .gap_3()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme::text_primary())
                 .child(label.to_string()),
         )
-        .child(components::segmented_selector(
+        .child(components::segmented_selector_with_tips(
             Box::leak(format!("f1-seg-{key}").into_boxed_str()),
-            &options,
+            &opts_with_tips,
             &cur,
             cx,
             move |this, val, _| {
                 on_action(this, ConfigAction::SetF1(key, val));
             },
-        ))
+        ));
+    if !tip.is_empty() {
+        row = row.tooltip(crate::i18n::make_tooltip(tip));
+    }
+    row
 }
 
 fn opts_plain(items: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -303,6 +326,14 @@ pub fn render_config<T: 'static>(
                         "DARNER_BVH_BUILDER",
                         "GPU BVH Builder",
                         "Build ray-tracing geometry structures asynchronously on GPU",
+                        cx,
+                        on_action,
+                    ))
+                    .child(segmented_setting(
+                        state,
+                        "DARNER_ADAPTER",
+                        "Display GPU Adapter",
+                        opts_plain(&[("Auto", "auto"), ("GPU 0", "0"), ("GPU 1", "1")]),
                         cx,
                         on_action,
                     ))
@@ -554,6 +585,78 @@ pub fn render_config<T: 'static>(
                 "Render rolling GPU/CPU latency charts inside overlay",
                 cx,
                 on_action,
+            ))
+            .child(components::two_col_row(
+                switch_setting(
+                    state,
+                    "DARNER_PANEL_FPS",
+                    "Panel: FPS Counter",
+                    "Include FPS readout in F3 stats overlay",
+                    cx,
+                    on_action,
+                ),
+                switch_setting(
+                    state,
+                    "DARNER_PANEL_PICTURE",
+                    "Panel: Picture Metrics",
+                    "Display active internal & output resolutions",
+                    cx,
+                    on_action,
+                ),
+            ))
+            .child(components::two_col_row(
+                switch_setting(
+                    state,
+                    "DARNER_PANEL_GPU",
+                    "Panel: GPU Timing",
+                    "Show host GPU frame execution time",
+                    cx,
+                    on_action,
+                ),
+                switch_setting(
+                    state,
+                    "DARNER_PANEL_GAME",
+                    "Panel: Game Simulation",
+                    "Show game simulation & thread timings",
+                    cx,
+                    on_action,
+                ),
+            ))
+            .child(components::two_col_row(
+                switch_setting(
+                    state,
+                    "DARNER_PANEL_MEMORY",
+                    "Panel: Memory Allocation",
+                    "Show RAM & VRAM pool headroom counters",
+                    cx,
+                    on_action,
+                ),
+                switch_setting(
+                    state,
+                    "DARNER_PANEL_CPU",
+                    "Panel: CPU Utilization",
+                    "Show host CPU worker utilization",
+                    cx,
+                    on_action,
+                ),
+            ))
+            .child(components::two_col_row(
+                switch_setting(
+                    state,
+                    "DARNER_PANEL_SPECS",
+                    "Panel: Hardware Specs",
+                    "Show GPU & driver telemetry header",
+                    cx,
+                    on_action,
+                ),
+                switch_setting(
+                    state,
+                    "DARNER_PANEL_COST",
+                    "Panel: Pass Breakdown",
+                    "Show per-pass cost accounting",
+                    cx,
+                    on_action,
+                ),
             )),
 
         ConfigSubTab::ControlsBindings => div()
@@ -605,15 +708,31 @@ pub fn render_config<T: 'static>(
                 cx,
                 on_action,
             ))
+            .child(switch_setting(
+                state,
+                "DARNER_IME_ENGLISH",
+                "Force English IME Input",
+                "Lock keyboard virtual input layout to English ASCII",
+                cx,
+                on_action,
+            ))
+            .child(segmented_setting(
+                state,
+                "DARNER_MENU_PAD",
+                "Controller Passthrough Mode",
+                opts_plain(&[("Off", "off"), ("Direct", "on")]),
+                cx,
+                on_action,
+            ))
             .child(segmented_setting(
                 state,
                 "DARNER_PROMPTS",
                 "Button Icon Prompts",
                 opts_plain(&[
                     ("Auto", "auto"),
-                    ("Xbox", "xbox"),
+                    ("ABXY", "xbox"),
                     ("Keyboard", "keyboard"),
-                    ("PlayStation", "playstation"),
+                    ("Symbolic", "playstation"),
                 ]),
                 cx,
                 on_action,
@@ -689,6 +808,38 @@ pub fn render_config<T: 'static>(
                 "DARNER_JOIN_PARTS",
                 "Copy Merge Threshold",
                 opts_plain(&[("8", "8"), ("1", "1")]),
+                cx,
+                on_action,
+            ))
+            .child(switch_setting(
+                state,
+                "DARNER_PLACED_FILLS",
+                "Placed Resource Zero-Fills",
+                "Track placed heap initializations strictly",
+                cx,
+                on_action,
+            ))
+            .child(switch_setting(
+                state,
+                "DARNER_NARROW_BARRIERS",
+                "Narrow Subresource Barriers",
+                "Tighten state transitions per subresource",
+                cx,
+                on_action,
+            ))
+            .child(segmented_setting(
+                state,
+                "DARNER_CARD_BUFFERS_MIN_KB",
+                "GPU Buffer Resident Floor",
+                opts_plain(&[("64 KB", "64"), ("256 KB", "256"), ("1024 KB", "1024")]),
+                cx,
+                on_action,
+            ))
+            .child(switch_setting(
+                state,
+                "DARNER_PORT_CONSTANTS",
+                "Fast-Path Root Constants",
+                "Forward constant updates via ring buffers",
                 cx,
                 on_action,
             ))

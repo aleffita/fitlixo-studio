@@ -9,7 +9,7 @@ PackageName: FitLixo Studio
 PackageUrl: https://github.com/aleffita/fitlixo-studio
 License: MIT
 LicenseUrl: https://github.com/aleffita/fitlixo-studio/blob/main/LICENSE
-ShortDescription: Synthwave GPUI desktop launcher, updater, and CLI shell for Xbox Series X|S PC runtime layers.
+ShortDescription: Desktop runtime launcher, configuration studio, and CLI for Direct3D 12 package execution on PC.
 Tags:
   - launcher
   - gpui
