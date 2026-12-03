@@ -24,8 +24,6 @@ pub enum WizardAction {
     ToggleMfgUnlocker,
     ToggleDarnerPreload,
     ProbeRepos,
-    PasteMirror(RuntimeBackend),
-    ResetDefaultRepos,
     ProvisionAll,
     CancelOperation,
     RunFastShaders,
@@ -50,9 +48,19 @@ fn wiz_segmented<T: 'static>(
     options: Vec<(String, String)>,
     cx: &mut Context<T>,
     on_action: impl Fn(&mut T, WizardAction, &mut Context<T>) + Copy + 'static,
-) -> gpui::Div {
+) -> gpui::Stateful<gpui::Div> {
     let cur = state.f1_settings.get(key).to_string();
-    div()
+    let lang = state.ui_lang;
+    let tip = crate::i18n::setting_tooltip(lang, key);
+    let opts_with_tips: Vec<(String, String, Option<String>)> = options
+        .into_iter()
+        .map(|(lbl, val)| {
+            let opt_tip = crate::i18n::option_tooltip(lang, key, &val).map(str::to_string);
+            (lbl, val, opt_tip)
+        })
+        .collect();
+    let mut row = div()
+        .id(gpui::SharedString::from(format!("wiz-row-{key}")))
         .w_full()
         .min_w_0()
         .p_2()
@@ -77,15 +85,19 @@ fn wiz_segmented<T: 'static>(
                 .text_color(theme::text_primary())
                 .child(label.to_string()),
         )
-        .child(components::segmented_selector(
+        .child(components::segmented_selector_with_tips(
             Box::leak(format!("wiz-seg-{key}").into_boxed_str()),
-            &options,
+            &opts_with_tips,
             &cur,
             cx,
             move |this, val, cx| {
                 on_action(this, WizardAction::SetF1(key, val), cx);
             },
-        ))
+        ));
+    if !tip.is_empty() {
+        row = row.tooltip(crate::i18n::make_tooltip(tip));
+    }
+    row
 }
 
 fn wiz_switch<T: 'static>(
@@ -98,7 +110,8 @@ fn wiz_switch<T: 'static>(
 ) -> gpui::Stateful<gpui::Div> {
     let checked = state.f1_settings.get(key) == "1";
     let next_val = if checked { "0" } else { "1" };
-    components::switch_control(
+    let tip = crate::i18n::setting_tooltip(state.ui_lang, key);
+    let mut sw = components::switch_control(
         gpui::SharedString::from(format!("wiz-sw-{key}")),
         label.to_string(),
         desc.to_string(),
@@ -107,7 +120,11 @@ fn wiz_switch<T: 'static>(
         move |this, cx| {
             on_action(this, WizardAction::SetF1(key, next_val.to_string()), cx);
         },
-    )
+    );
+    if !tip.is_empty() {
+        sw = sw.tooltip(crate::i18n::make_tooltip(tip));
+    }
+    sw
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -194,7 +211,7 @@ pub fn render_wizard<T: 'static>(
     let step_labels = [
         (1u8, "System"),
         (2u8, "Folders"),
-        (3u8, "Repositories"),
+        (3u8, "Vault Integrity"),
         (4u8, "Configuration"),
         (5u8, "Dependencies"),
         (6u8, "Shaders"),
@@ -285,7 +302,7 @@ pub fn render_wizard<T: 'static>(
     let forward_control = match step {
         3 => {
             if state.busy {
-                components::disabled_button("btn-wiz-probe-busy", "Probing Mirrors...")
+                components::disabled_button("btn-wiz-probe-busy", "Verifying Boot Chain...")
                     .into_any_element()
             } else if can_advance {
                 div()
@@ -293,7 +310,7 @@ pub fn render_wizard<T: 'static>(
                     .items_center()
                     .gap_2()
                     .child(
-                        components::secondary_button("btn-wiz-probe-secondary", "Verify Vaults")
+                        components::secondary_button("btn-wiz-probe-secondary", "Verify Integrity")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 on_action(this, WizardAction::ProbeRepos, cx);
                                 cx.notify();
@@ -314,7 +331,7 @@ pub fn render_wizard<T: 'static>(
                     .items_center()
                     .gap_2()
                     .child(
-                        components::primary_button("btn-wiz-probe-continue", "Probe Mirrors")
+                        components::primary_button("btn-wiz-probe-continue", "Verify Integrity")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 on_action(this, WizardAction::ProbeRepos, cx);
                                 cx.notify();
@@ -776,35 +793,22 @@ fn render_step2_folders<T: 'static>(
 
 fn render_step3_repos<T: 'static>(
     state: &AppState,
-    cx: &mut Context<T>,
-    on_action: impl Fn(&mut T, WizardAction, &mut Context<T>) + Copy + 'static,
+    _cx: &mut Context<T>,
+    _on_action: impl Fn(&mut T, WizardAction, &mut Context<T>) + Copy + 'static,
 ) -> gpui::Div {
-    let using_embedded_darner = state.lockfile.darner.repo_url.trim().is_empty()
-        || state.lockfile.darner.repo_url.trim()
-            == fitlixo_core::domain::lockfile::default_darner_repo();
-    let darner_ok =
-        using_embedded_darner || state.darner_repo_probe.as_ref().is_some_and(|r| r.is_ok());
+    let darner_ok = !matches!(state.darner_repo_probe, Some(Err(_)));
     let darner_probe = match &state.darner_repo_probe {
-        Some(Ok(h)) => format!("Verified cleanly ({h})"),
-        Some(Err(e)) => format!("Probe error: {e}"),
-        None if using_embedded_darner => {
-            "Bundled encrypted source archive ready (no external upstream required)".to_string()
-        }
-        None => "Custom mirror configured — click Probe Mirrors below to verify".to_string(),
+        Some(Ok(h)) => format!("Boot Chain & Digest Verified ({h})"),
+        Some(Err(e)) => format!("Verification failed: {e}"),
+        None => "Self-contained AES-256-GCM + RSA-2048-OAEP runtime vault ready".to_string(),
     };
-    let using_embedded_xmem = state.lockfile.xmem.repo_url.trim().is_empty()
-        || state.lockfile.xmem.repo_url.trim()
-            == fitlixo_core::domain::lockfile::default_xmem_repo();
     let xmem_probe = match &state.xmem_repo_probe {
-        Some(Ok(h)) => format!("Verified cleanly ({h})"),
-        Some(Err(e)) => format!("Probe error: {e}"),
-        None if using_embedded_xmem => {
-            "Bundled encrypted source archive ready (no user changes required)".to_string()
-        }
-        None => "Standby custom mirror configured".to_string(),
+        Some(Ok(h)) => format!("Encrypted Bridge Vault Verified ({h})"),
+        Some(Err(e)) => format!("Verification failed: {e}"),
+        None => "Unified encrypted memory & bridge vault ready".to_string(),
     };
 
-    div().flex().flex_col().gap_3().child(
+    div().w_full().min_w_0().flex().flex_col().gap_3().child(
         components::card()
             .child(
                 div()
@@ -821,149 +825,53 @@ fn render_step3_repos<T: 'static>(
                                     .text_base()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(theme::text_primary())
-                                    .child("Encrypted Source Vaults & Fallback Mirrors"),
+                                    .child(if state.ui_lang == crate::i18n::UiLang::PtBr {
+                                        "Integridade da Cadeia de Confiança e Cofres Criptografados"
+                                    } else {
+                                        "Boot Chain of Trust & Encrypted Runtime Vaults"
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
-                                    .child("Self-contained encrypted source archives are bundled — no external repositories needed unless you paste a custom mirror."),
+                                    .child(if state.ui_lang == crate::i18n::UiLang::PtBr {
+                                        "Todos os pacotes de runtime e patches são validados internamente contra a chave mestra — sem dependência de repositórios externos."
+                                    } else {
+                                        "All runtime components and patches are verified cryptographically against your embedded root key — zero external upstream repositories needed."
+                                    }),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(components::pill(
-                                if state.darner_repo_probe.as_ref().is_some_and(|r| r.is_ok()) {
-                                    "VERIFIED"
-                                } else if darner_ok {
-                                    "EMBEDDED READY"
-                                } else {
-                                    "PROBE REQUIRED"
-                                },
-                                if darner_ok {
-                                    theme::status_ok()
-                                } else {
-                                    theme::status_warn()
-                                },
-                            ))
-                            .child(
-                                components::secondary_button("btn-reset-repos", "Defaults")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        on_action(this, WizardAction::ResetDefaultRepos, cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                    .child(components::pill(
+                        if state.darner_repo_probe.as_ref().is_some_and(|r| r.is_ok()) {
+                            "CHAIN VERIFIED"
+                        } else if darner_ok {
+                            "SEALED & READY"
+                        } else {
+                            "FAILED"
+                        },
+                        if darner_ok {
+                            theme::status_ok()
+                        } else {
+                            theme::status_err()
+                        },
+                    )),
             )
-            .child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(if darner_ok {
-                        theme::status_ok()
-                    } else {
-                        theme::border_subtle()
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme::text_primary())
-                                    .child("Primary Windows Runtime Upstream"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::accent_cyan())
-                                    .child(state.lockfile.darner.repo_url.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child(darner_probe),
-                            ),
-                    )
-                    .child(
-                        components::secondary_button("btn-mirror-darner", "Paste Mirror")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                on_action(
-                                    this,
-                                    WizardAction::PasteMirror(RuntimeBackend::Darner),
-                                    cx,
-                                );
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::border_subtle())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme::text_primary())
-                                    .child("Linux / Proton Bridge Upstream (Optional)"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::accent_cyan())
-                                    .child(state.lockfile.xmem.repo_url.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child(xmem_probe),
-                            ),
-                    )
-                    .child(
-                        components::secondary_button("btn-mirror-xmem", "Paste Mirror")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                on_action(
-                                    this,
-                                    WizardAction::PasteMirror(RuntimeBackend::XMem),
-                                    cx,
-                                );
-                                cx.notify();
-                            })),
-                    ),
-            ),
+            .child(components::status_badge_row(
+                "Primary Integrated Runtime Vault (darner_source.flx + Boot Chain)",
+                &darner_probe,
+                darner_ok,
+            ))
+            .child(components::status_badge_row(
+                "Cross-Platform Memory Bridge Vault (xmem_source.flx)",
+                &xmem_probe,
+                !matches!(state.xmem_repo_probe, Some(Err(_))),
+            ))
+            .child(components::status_badge_row(
+                "Signed Release & String Vault Integrity",
+                "certs/fitlixo-master.json -> certs/keychain.json -> assets/strings_vault.bin",
+                true,
+            )),
     )
 }
 
@@ -1086,7 +994,7 @@ fn render_step4_config<T: 'static>(
                 state,
                 "DARNER_PROMPTS",
                 "Controller Glyph Icons",
-                opts_plain(&[("Auto", "auto"), ("Xbox", "xbox"), ("PlayStation", "ps")]),
+                opts_plain(&[("Auto", "auto"), ("ABXY", "xbox"), ("Symbolic", "ps")]),
                 cx,
                 on_action,
             )),

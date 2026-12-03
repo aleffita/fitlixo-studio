@@ -51,7 +51,7 @@ pub struct ProvisionProgressUpdate {
     pub ratio: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DependencyStatus {
     pub darner_exe: bool,
     pub agility_d3d12: bool,

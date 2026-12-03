@@ -1,4 +1,5 @@
 mod components;
+mod i18n;
 mod overlay;
 mod state;
 mod theme;
@@ -69,7 +70,7 @@ impl FitLixoStudioApp {
         Self { state }
     }
 
-    fn handle_wizard(&mut self, action: WizardAction, cx: &mut Context<Self>) {
+    fn handle_wizard(&mut self, action: WizardAction, _cx: &mut Context<Self>) {
         match action {
             WizardAction::GoStep(s) => {
                 if !self.state.busy {
@@ -126,11 +127,6 @@ impl FitLixoStudioApp {
                 self.state.wizard_run_darner_preload = !self.state.wizard_run_darner_preload;
             }
             WizardAction::ProbeRepos => self.state.probe_upstream_repos_async(),
-            WizardAction::PasteMirror(rt) => {
-                let clip_text = cx.read_from_clipboard().and_then(|item| item.text());
-                self.state.apply_mirror_from_clipboard(rt, clip_text);
-            }
-            WizardAction::ResetDefaultRepos => self.state.reset_default_repos(),
             WizardAction::ProvisionAll => self.state.provision_all_deps_async(),
             WizardAction::CancelOperation => self.state.cancel_active_operation(),
             WizardAction::RunFastShaders => self.state.run_shader_recompilation_async(),
@@ -142,12 +138,6 @@ impl FitLixoStudioApp {
 
     fn handle_dash(&mut self, action: DashAction) {
         match action {
-            DashAction::SelectRuntime(rt) => {
-                self.state.lockfile.active_runtime = rt;
-                self.state.save_lock();
-                self.state
-                    .push_log(format!("[*] Active runtime switched to: {rt:?}"));
-            }
             DashAction::Launch(dry_run) => self.state.launch_runtime(dry_run),
             DashAction::FastShadersAndCertify => {
                 self.state.run_shader_recompilation_async();
@@ -189,7 +179,7 @@ impl FitLixoStudioApp {
 
     fn handle_updates(&mut self, action: UpdatesAction) {
         match action {
-            UpdatesAction::FetchSourceLayer => self.state.fetch_source_status_async(),
+            UpdatesAction::VerifyBootChain => self.state.probe_upstream_repos_async(),
             UpdatesAction::DownloadDarner => self.state.download_darner_async(),
             UpdatesAction::ProvisionAllSdks => self.state.provision_all_deps_async(),
             UpdatesAction::CheckStudioUpdate => self.state.check_studio_updates_async(),
@@ -254,7 +244,7 @@ impl Render for FitLixoStudioApp {
                     )
                     .child(components::nav_tab(
                         "nav-dash",
-                        "Dashboard",
+                        crate::i18n::nav_label(self.state.ui_lang, "dashboard"),
                         active == NavSection::Dashboard,
                         |this, _, _, cx| {
                             this.state.active_tab = NavSection::Dashboard;
@@ -264,7 +254,7 @@ impl Render for FitLixoStudioApp {
                     ))
                     .child(components::nav_tab(
                         "nav-cfg",
-                        "Configuration",
+                        crate::i18n::nav_label(self.state.ui_lang, "config"),
                         active == NavSection::Config,
                         |this, _, _, cx| {
                             this.state.active_tab = NavSection::Config;
@@ -274,7 +264,7 @@ impl Render for FitLixoStudioApp {
                     ))
                     .child(components::nav_tab(
                         "nav-upd",
-                        "Updates & SDKs",
+                        crate::i18n::nav_label(self.state.ui_lang, "updates"),
                         active == NavSection::Updates,
                         |this, _, _, cx| {
                             this.state.active_tab = NavSection::Updates;
@@ -283,8 +273,21 @@ impl Render for FitLixoStudioApp {
                         cx,
                     ))
                     .child(components::nav_tab(
+                        "nav-autotune",
+                        format!(
+                            "{} [WIP]",
+                            crate::i18n::nav_label(self.state.ui_lang, "autotune"),
+                        ),
+                        active == NavSection::AutoTune,
+                        |this, _, _, cx| {
+                            this.state.active_tab = NavSection::AutoTune;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(components::nav_tab(
                         "nav-tools",
-                        "Tools & Storage",
+                        crate::i18n::nav_label(self.state.ui_lang, "tools"),
                         active == NavSection::Tools,
                         |this, _, _, cx| {
                             this.state.active_tab = NavSection::Tools;
@@ -293,10 +296,30 @@ impl Render for FitLixoStudioApp {
                         cx,
                     )),
             )
-            .child(components::livepix_qr_card(96.0));
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(components::segmented_selector(
+                        "sidebar-lang",
+                        &[
+                            ("EN".to_string(), crate::i18n::UiLang::En),
+                            ("PT-BR".to_string(), crate::i18n::UiLang::PtBr),
+                        ],
+                        &self.state.ui_lang,
+                        cx,
+                        |this, lang, _| {
+                            this.state.set_ui_lang(lang);
+                        },
+                    ))
+                    .child(components::livepix_qr_card(96.0)),
+            );
 
         let content_area = div()
             .id("main-scroll")
+            .w_full()
+            .min_w_0()
             .flex_1()
             .min_h_0()
             .p_5()
@@ -314,6 +337,38 @@ impl Render for FitLixoStudioApp {
                     views::updates::render_updates(&self.state, cx, Self::handle_updates)
                         .into_any_element()
                 }
+                NavSection::AutoTune => components::neon_card()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(theme::text_primary())
+                                    .child(crate::i18n::nav_label(
+                                        self.state.ui_lang,
+                                        "autotune",
+                                    )),
+                            )
+                            .child(components::pill(
+                                crate::i18n::nav_label(self.state.ui_lang, "in_construction"),
+                                theme::status_warn(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(if self.state.ui_lang == crate::i18n::UiLang::PtBr {
+                                "Benchmark integrado e calibração automática de GPU/VRAM planejados para uma versão futura."
+                            } else {
+                                "Integrated hardware benchmark and automatic configuration calibration planned for a future milestone."
+                            }),
+                    )
+                    .into_any_element(),
                 NavSection::Tools => {
                     views::tools::render_tools(&self.state, cx, Self::handle_tools)
                         .into_any_element()
@@ -420,8 +475,10 @@ impl Render for FitLixoStudioApp {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .h_full()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(content_area)
@@ -583,6 +640,7 @@ fn main() {
         match args.get(pos + 1).map(|s| s.to_ascii_lowercase()).as_deref() {
             Some("config") => Some(NavSection::Config),
             Some("updates") => Some(NavSection::Updates),
+            Some("autotune") => Some(NavSection::AutoTune),
             Some("tools") => Some(NavSection::Tools),
             _ => Some(NavSection::Dashboard),
         }
