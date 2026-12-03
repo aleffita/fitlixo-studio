@@ -1,4 +1,5 @@
 pub mod bindings;
+pub mod encrypted_blob;
 pub mod f1_settings;
 pub mod lockfile;
 pub mod math_accel;

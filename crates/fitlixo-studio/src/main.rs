@@ -443,8 +443,96 @@ fn main() {
             env!("CARGO_PKG_VERSION")
         );
         println!(
-            "Usage: fitlixo-studio.exe [--version | --help | --check-update | --overlay | --wizard | --step <1..6> | --tab <dashboard|config|updates|tools> | --config-page <0..6> | --emit-qr-svg <path>]"
+            "Usage: fitlixo-studio.exe [--version | --help | --check-update | --seal-blob <in> <out> | --extract-blob <blob> <dest> | --rotate-keychain <tag> <cert_json> <keychain_json> | --wrap-blob-layer <blob> <cert_json> <keychain_json> | --verify-keychain <cert_json> <keychain_json> | --overlay | --wizard | --step <1..6> | --tab <dashboard|config|updates|tools> | --config-page <0..6> | --emit-qr-svg <path>]"
         );
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--rotate-keychain")
+        && let (Some(tag), Some(cert_p), Some(chain_p)) =
+            (args.get(pos + 1), args.get(pos + 2), args.get(pos + 3))
+    {
+        use fitlixo_core::domain::encrypted_blob::{KeyChainManifest, append_keychain_epoch};
+        let cert_json = std::fs::read_to_string(cert_p).expect("Failed reading master cert JSON");
+        let chain_path = std::path::Path::new(chain_p);
+        let mut chain = KeyChainManifest::load_file(chain_path).expect("Failed loading keychain");
+        let link = append_keychain_epoch(&mut chain, tag, &cert_json)
+            .expect("Failed appending rotated keychain epoch");
+        chain.save_file(chain_path).expect("Failed saving keychain");
+        println!(
+            "Rotated keychain to epoch {} for release {} (link {})",
+            link.epoch, link.release_tag, link.link_sha256
+        );
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--wrap-blob-layer")
+        && let (Some(blob_p), Some(cert_p), Some(chain_p)) =
+            (args.get(pos + 1), args.get(pos + 2), args.get(pos + 3))
+    {
+        use fitlixo_core::domain::encrypted_blob::{KeyChainManifest, add_key_layer_to_blob};
+        let raw = std::fs::read(blob_p).expect("Failed reading blob");
+        let cert_json = std::fs::read_to_string(cert_p).expect("Failed reading master cert JSON");
+        let chain = KeyChainManifest::load_file(std::path::Path::new(chain_p))
+            .expect("Failed loading keychain");
+        let head = chain.head_epoch();
+        let layered = add_key_layer_to_blob(&raw, head, &cert_json, &chain)
+            .expect("Failed adding key-wrap layer");
+        std::fs::write(blob_p, &layered).expect("Failed updating layered blob");
+        println!("Added key-wrap layer (epoch {head}) to {blob_p} without re-encrypting payload");
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--verify-keychain")
+        && let (Some(cert_p), Some(chain_p)) = (args.get(pos + 1), args.get(pos + 2))
+    {
+        use fitlixo_core::domain::encrypted_blob::{KeyChainManifest, derive_epoch_kek};
+        let cert_json = std::fs::read_to_string(cert_p).expect("Failed reading master cert JSON");
+        let chain = KeyChainManifest::load_file(std::path::Path::new(chain_p))
+            .expect("Failed loading keychain");
+        let head = chain.head_epoch();
+        derive_epoch_kek(head, &cert_json, &chain).expect("Boot chain verification failed");
+        println!("Verified Boot Chain of Trust from Root (epoch 0) through head epoch {head}");
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--seal-blob")
+        && let (Some(in_path), Some(out_path)) = (args.get(pos + 1), args.get(pos + 2))
+    {
+        let raw = std::fs::read(in_path).expect("Failed reading input payload to seal");
+        let sealed = fitlixo_core::domain::encrypted_blob::seal_blob_default(&raw)
+            .expect("Failed sealing encrypted blob");
+        if let Some(parent) = std::path::Path::new(out_path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(out_path, sealed).expect("Failed writing sealed .flx blob");
+        println!("Sealed {} -> {} ({} bytes)", in_path, out_path, raw.len());
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--extract-blob")
+        && let (Some(blob_path), Some(dest_dir)) = (args.get(pos + 1), args.get(pos + 2))
+    {
+        let blob = std::fs::read(blob_path).expect("Failed reading encrypted blob");
+        if std::path::Path::new(blob_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains("source"))
+        {
+            let count = fitlixo_core::domain::encrypted_blob::extract_encrypted_zip_to_dir(
+                &blob,
+                std::path::Path::new(dest_dir),
+            )
+            .expect("Failed extracting encrypted source archive");
+            println!("Extracted {count} files from {blob_path} -> {dest_dir}");
+        } else {
+            let plain = fitlixo_core::domain::encrypted_blob::decrypt_blob(&blob)
+                .expect("Failed decrypting .flx blob");
+            let dest = std::path::Path::new(dest_dir);
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(dest, &plain).expect("Failed writing decrypted file");
+            println!(
+                "Decrypted {blob_path} -> {dest_dir} ({} bytes)",
+                plain.len()
+            );
+        }
         return;
     }
     if args.iter().any(|a| a == "--check-update") {

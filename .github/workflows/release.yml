@@ -14,8 +14,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Clean-Room & Test Verification
+        shell: pwsh
+        run: |
+          .\tests\Test-CleanRoom.ps1
+          cargo test --workspace
       - name: Build Release Binary
         run: cargo build --release -p fitlixo-studio
+      - name: Rotate Boot Keychain & Build Patched Runtime Artifact
+        shell: pwsh
+        run: |
+          $verTag = $env:GITHUB_REF_NAME
+          .\target\release\fitlixo-studio.exe --verify-keychain certs\fitlixo-master.json certs\keychain.json
+          .\target\release\fitlixo-studio.exe --rotate-keychain $verTag certs\fitlixo-master.json certs\keychain.json
+          $work = Join-Path $env:RUNNER_TEMP "darner-patched-build"
+          if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+          .\target\release\fitlixo-studio.exe --extract-blob assets\darner_source.flx $work
+          git -C $work init -q
+          Get-ChildItem patches -Filter *.patch | Sort-Object Name | ForEach-Object {
+            git -C $work apply --index $_.FullName
+          }
+          cargo build --manifest-path (Join-Path $work "Cargo.toml") --release -p darner
+          New-Item -Path dist -ItemType Directory -Force | Out-Null
+          .\target\release\fitlixo-studio.exe --seal-blob (Join-Path $work "target\release\darner.exe") dist\darner-patched.flx
+          .\target\release\fitlixo-studio.exe --wrap-blob-layer dist\darner-patched.flx certs\fitlixo-master.json certs\keychain.json
       - name: Prepare Release Staging
         shell: pwsh
         run: |
@@ -24,6 +46,7 @@ jobs:
           Copy-Item scripts\fitlixo-studio.ps1 dist\fitlixo-studio.ps1
           Copy-Item certs\fitlixo-root.cer dist\fitlixo-root.cer
           Copy-Item certs\fitlixo-master.json dist\fitlixo-master.json
+          Copy-Item certs\keychain.json dist\keychain.json
       - name: Sign Artifacts with fitlixo PKI
         env:
           FITLIXO_SIGN_CERT_B64: ${{ secrets.FITLIXO_SIGN_CERT_B64 }}
@@ -65,7 +88,9 @@ jobs:
             dist/fitlixo-studio-windows-x64.zip
             dist/fitlixo-studio-winget-manifests.zip
             dist/fitlixo-studio.ps1
+            dist/darner-patched.flx
             dist/fitlixo-root.cer
             dist/fitlixo-master.json
+            dist/keychain.json
             dist/SHA256SUMS.txt
           generate_release_notes: true

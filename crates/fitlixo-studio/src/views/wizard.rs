@@ -288,11 +288,25 @@ pub fn render_wizard<T: 'static>(
                 components::disabled_button("btn-wiz-probe-busy", "Probing Mirrors...")
                     .into_any_element()
             } else if can_advance {
-                components::primary_button("btn-wiz-next", "Continue →")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        on_action(this, WizardAction::GoStep(4), cx);
-                        cx.notify();
-                    }))
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        components::secondary_button("btn-wiz-probe-secondary", "Verify Vaults")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                on_action(this, WizardAction::ProbeRepos, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        components::primary_button("btn-wiz-next", "Continue →").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                on_action(this, WizardAction::GoStep(4), cx);
+                                cx.notify();
+                            }),
+                        ),
+                    )
                     .into_any_element()
             } else {
                 div()
@@ -362,7 +376,24 @@ pub fn render_wizard<T: 'static>(
             }
         }
         6 => {
-            if can_advance {
+            if state.busy {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        components::danger_button("btn-wiz-cancel-step6-footer", "Cancel")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                on_action(this, WizardAction::CancelOperation, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(components::disabled_button(
+                        "btn-wiz-finish-locked",
+                        "Finish Setup",
+                    ))
+                    .into_any_element()
+            } else if can_advance {
                 components::primary_button("btn-wiz-finish", "Finish Setup")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         on_action(this, WizardAction::UnlockApp(false), cx);
@@ -748,16 +779,29 @@ fn render_step3_repos<T: 'static>(
     cx: &mut Context<T>,
     on_action: impl Fn(&mut T, WizardAction, &mut Context<T>) + Copy + 'static,
 ) -> gpui::Div {
-    let darner_ok = state.darner_repo_probe.as_ref().is_some_and(|r| r.is_ok());
+    let using_embedded_darner = state.lockfile.darner.repo_url.trim().is_empty()
+        || state.lockfile.darner.repo_url.trim()
+            == fitlixo_core::domain::lockfile::default_darner_repo();
+    let darner_ok =
+        using_embedded_darner || state.darner_repo_probe.as_ref().is_some_and(|r| r.is_ok());
     let darner_probe = match &state.darner_repo_probe {
-        Some(Ok(h)) => format!("Verified reachable (HEAD {h})"),
+        Some(Ok(h)) => format!("Verified cleanly ({h})"),
         Some(Err(e)) => format!("Probe error: {e}"),
-        None => "Defaults pre-configured — click Probe Mirrors below to verify".to_string(),
+        None if using_embedded_darner => {
+            "Bundled encrypted source archive ready (no external upstream required)".to_string()
+        }
+        None => "Custom mirror configured — click Probe Mirrors below to verify".to_string(),
     };
+    let using_embedded_xmem = state.lockfile.xmem.repo_url.trim().is_empty()
+        || state.lockfile.xmem.repo_url.trim()
+            == fitlixo_core::domain::lockfile::default_xmem_repo();
     let xmem_probe = match &state.xmem_repo_probe {
-        Some(Ok(h)) => format!("Verified reachable (HEAD {h})"),
+        Some(Ok(h)) => format!("Verified cleanly ({h})"),
         Some(Err(e)) => format!("Probe error: {e}"),
-        None => "Standby default — no user changes required".to_string(),
+        None if using_embedded_xmem => {
+            "Bundled encrypted source archive ready (no user changes required)".to_string()
+        }
+        None => "Standby custom mirror configured".to_string(),
     };
 
     div().flex().flex_col().gap_3().child(
@@ -777,13 +821,13 @@ fn render_step3_repos<T: 'static>(
                                     .text_base()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(theme::text_primary())
-                                    .child("Upstream Repositories & Fallback Mirrors"),
+                                    .child("Encrypted Source Vaults & Fallback Mirrors"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
-                                    .child("No edits needed here unless a mirror is offline — click Probe Mirrors in the bottom bar to verify and unlock Continue."),
+                                    .child("Self-contained encrypted source archives are bundled — no external repositories needed unless you paste a custom mirror."),
                             ),
                     )
                     .child(
@@ -792,7 +836,13 @@ fn render_step3_repos<T: 'static>(
                             .items_center()
                             .gap_2()
                             .child(components::pill(
-                                if darner_ok { "VERIFIED" } else { "PROBE REQUIRED" },
+                                if state.darner_repo_probe.as_ref().is_some_and(|r| r.is_ok()) {
+                                    "VERIFIED"
+                                } else if darner_ok {
+                                    "EMBEDDED READY"
+                                } else {
+                                    "PROBE REQUIRED"
+                                },
                                 if darner_ok {
                                     theme::status_ok()
                                 } else {
@@ -1049,8 +1099,10 @@ fn render_step4_config<T: 'static>(
                 "DARNER_MENU_RES",
                 sv(sid::CFG_RES_PRIMARY),
                 opts_plain(&[
-                    ("1440p", "1440"),
+                    ("720p", "720"),
+                    ("1080p", "1080"),
                     ("1080p→1440p", "1080to1440"),
+                    ("1440p", "1440"),
                     ("4K", "4k"),
                 ]),
                 cx,
@@ -1680,12 +1732,11 @@ fn render_step6_shaders<T: 'static>(
                     })
                     .child(if let Some(p) = prog {
                         format!(
-                            "{} — {}/{} ({} indexed, {}s)",
+                            "{} — {}/{} ({}s)",
                             p.phase,
                             p.done,
                             p.total,
-                            p.vault_entries,
-                            p.elapsed_ms / 1000
+                            state.elapsed_secs().max(p.elapsed_ms / 1000)
                         )
                     } else if let Some(Ok(rep)) = &state.shader_report {
                         format!(
@@ -1696,7 +1747,7 @@ fn render_step6_shaders<T: 'static>(
                             rep.recommended_workers
                         )
                     } else if let Some(Err(e)) = &state.shader_report {
-                        format!("Preparation failed: {}", components::compact_text(e, 110))
+                        format!("Preparation stopped: {}", components::compact_text(e, 110))
                     } else if state.boot_certified {
                         "Fast Boot Lock verified cleanly for current runtime and package."
                             .to_string()
@@ -1720,6 +1771,15 @@ fn render_step6_shaders<T: 'static>(
                             }))
                             .into_any_element()
                     })
+                    .when(busy, |this| {
+                        this.child(
+                            components::danger_button("btn-wiz-shaders-cancel", "Cancel")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    on_action(this, WizardAction::CancelOperation, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(if ready && !busy {
                         components::secondary_button("btn-wiz-launch", "Save & Launch Game")
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1732,5 +1792,37 @@ fn render_step6_shaders<T: 'static>(
                             .into_any_element()
                     }),
             ),
+    )
+    .child(
+        components::card()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme::accent_cyan())
+                            .child("Live Shader Pipeline Output"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(if busy {
+                                format!("Elapsed {}", format_elapsed(state.elapsed_secs()))
+                            } else {
+                                "Also streamed to terminal stdout".to_string()
+                            }),
+                    ),
+            )
+            .children(state.logs.iter().rev().take(8).rev().map(|line| {
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(components::compact_text(line, 112))
+            })),
     )
 }

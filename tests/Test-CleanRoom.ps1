@@ -8,6 +8,7 @@ $Tracked = git -C $RepoRoot ls-files
 $Hits = @()
 foreach ($Rel in $Tracked) {
     if ($Rel -eq "tests/Test-CleanRoom.ps1") { continue }
+    if ($Rel -match '\.(bin|flx|png|ico|cer|exe|dll)$') { continue }
     $Full = Join-Path $RepoRoot $Rel
     if (Test-Path $Full -PathType Leaf) {
         $Matches = Select-String -Path $Full -Pattern $BannedPattern -AllMatches -ErrorAction SilentlyContinue

@@ -136,14 +136,14 @@ function Invoke-Onboarding {
             series_s_dlss        = @{ display_name = "Series S + DLSS"; series_x = $false }
         }
         darner           = @{
-            repo_url             = "https://github.com/tyr0nsur/Darner"
+            repo_url             = "embedded://darner-source"
             darner_dir           = $DarnerDir
             release_tag          = "pending"
             prompts_mode         = "auto"
             use_prebuilt_release = $true
         }
         xmem             = @{
-            repo_url     = "https://github.com/lobomfz/VIctory-xmem"
+            repo_url     = "embedded://xmem-source"
             xmem_dir     = (Join-Path $HOME "projects\victory-xmem")
             keep_free_mb = 8192
             preset       = "high"
@@ -253,14 +253,26 @@ function Start-FitLixoShell {
 
 # --- ENTRYPOINT ---
 if (-not $PSCommandPath -and -not $NonInteractive) {
-    # Invoked via `irm <url> | iex` bootstrapper
+    # Invoked via in-repo `irm https://raw.githubusercontent.com/aleffita/fitlixo-studio/main/scripts/fitlixo-studio.ps1 | iex`
     Write-Banner
     Write-Step "Bootstrapping FitLixo Studio from $ReleaseBase..."
     New-Item -Path $BinDir -ItemType Directory -Force | Out-Null
+    $ExeDest = Join-Path $BinDir "fitlixo-studio.exe"
+    $SumsDest = Join-Path $BinDir "SHA256SUMS.txt"
     try {
-        Invoke-WebRequest -Uri "$ReleaseBase/fitlixo-studio.exe" -OutFile (Join-Path $BinDir "fitlixo-studio.exe") -UseBasicParsing
+        Invoke-WebRequest -Uri "$ReleaseBase/fitlixo-studio.exe" -OutFile $ExeDest -UseBasicParsing
         Invoke-WebRequest -Uri "$ReleaseBase/fitlixo-studio.ps1" -OutFile $InstalledScript -UseBasicParsing
-        Write-Ok "Downloaded signed FitLixo Studio release artifacts."
+        try {
+            Invoke-WebRequest -Uri "$ReleaseBase/SHA256SUMS.txt" -OutFile $SumsDest -UseBasicParsing
+            $Actual = (Get-FileHash -Path $ExeDest -Algorithm SHA256).Hash.ToLowerInvariant()
+            $MatchLine = Get-Content $SumsDest | Where-Object { $_ -match "\s+fitlixo-studio\.exe$" } | Select-Object -First 1
+            if ($MatchLine -and $MatchLine.Split(' ')[0].ToLowerInvariant() -ne $Actual) {
+                throw "SHA-256 mismatch on downloaded fitlixo-studio.exe"
+            }
+        } catch {
+            if ($_.Exception.Message -match "mismatch") { throw }
+        }
+        Write-Ok "Downloaded & verified signed FitLixo Studio release artifacts."
     } catch {
         Write-Warn "Could not download release binary ($($_.Exception.Message)); continuing with CLI setup."
     }

@@ -8,8 +8,8 @@
 
 - **Repository**: `D:\repos\fitlixo-studio` (`aleffita/fitlixo-studio`)
 - **Active branch**: `develop` (with uncommitted local improvements ready for consolidation; `main` / tag `v0.1.0` holds prior baseline).
-- **Upstream Repository Status**:
-  - `tyr0nsur/Darner` upstream repository IS UP (it was a different project repo that got DMCA'd).
+- **Source & Trust Model**:
+  - Zero external upstream repository dependencies: sources are internalized as encrypted blobs (`assets/darner_source.flx`, `assets/xmem_source.flx`) + Boot Chain of Trust (`certs/keychain.json`).
   - Still, FitLixo Studio internalizes its patched Darner fork + clean-room patch stack (`patches/`) + CI-encrypted release artifact (`AES-256-GCM + RSA` anchored to `fitlixo-master.json`) inside `aleffita/fitlixo-studio` Releases so end users get our fast shader pipeline and launcher IPC reliably even without Rust installed.
   - Local upstream clone stored at `D:\repos\external\Darner` for clean-room patch authoring.
 - **Important Environment Fact (Disk Space)**:
@@ -28,7 +28,7 @@
 4. [`crates/fitlixo-core/src/services/shader_recompiler.rs`](crates/fitlixo-core/src/services/shader_recompiler.rs) & [`state.rs`](crates/fitlixo-studio/src/state.rs): Captured both `stdout` and `stderr` on `darner.exe preload`, stopped silently swallowing preload exit failures as false `READY`, and gated Step 3 on `Probe Mirrors` + Step 5 on core deps.
 5. [`assets/strings_vault.bin`](assets/strings_vault.bin) & [`string_ids.rs`](crates/fitlixo-core/src/domain/string_ids.rs): Re-sealed vault (`55` encrypted entries) with descriptive runtime-decrypted labels instead of cryptic `"Profile A"` / `"Profile B"`, zero cleartext in repo or binary `.rdata`.
 6. [`components.rs`](crates/fitlixo-studio/src/components.rs), [`views/wizard.rs`](crates/fitlixo-studio/src/views/wizard.rs), [`views/config.rs`](crates/fitlixo-studio/src/views/config.rs), [`views/tools.rs`](crates/fitlixo-studio/src/views/tools.rs): Replaced Taffy collapsing grids with flex `two_col_row`, prevented pill clipping on long paths, redesigned Step 4 into AAA top Preset bar + 7 full F1 settings sub-pages (`Runtime`, `Picture`, `Upscaling & RT`, `Lighting`, `Memory`, `Frame Gen`, `HUD & Input`), wired `Install / Verify Dependencies` + `Cancel` + elapsed clock on Step 5.
-7. Cloned `tyr0nsur/Darner` upstream locally to `D:\repos\external\Darner` for clean-room patch development.
+7. Archived and encrypted clean local runtime source trees into `assets/darner_source.flx` and `assets/xmem_source.flx`, authored 3 clean-room patches (`0001`..`0003`), and added `certs/keychain.json` + `TelemetryServer` structured IPC hooks.
 
 ### Remaining Work (Priority Order After This Handoff)
 1. **Clean-Room Darner Patches (`patches/`) + Real ~26k/77k Parallel Shader Pipeline Integration**:

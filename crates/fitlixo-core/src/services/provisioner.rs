@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::adapters::OsCommandExecutor;
-use crate::domain::lockfile::{FitLixoLockfile, RuntimeBackend};
+use crate::domain::encrypted_blob;
+use crate::domain::lockfile::{
+    FitLixoLockfile, RuntimeBackend, default_darner_repo, default_xmem_repo,
+};
 use crate::ports::CommandExecutor;
 use crate::services::{darner_service, git_service};
 
@@ -535,7 +538,7 @@ pub fn provision_full_stack(
                 ratio: 0.05,
             });
             log("[*] Downloading patched runtime release artifact...".to_string());
-            let (exe_path, tag) = darner_service::download_darner_exe_with_progress(
+            match darner_service::download_darner_exe_with_progress(
                 &lock.darner.darner_dir,
                 cancel,
                 |done, total| {
@@ -550,10 +553,22 @@ pub fn provision_full_stack(
                         ratio: frac / stage_total as f32,
                     });
                 },
-            )?;
-            lock.darner.darner_exe_path = Some(exe_path.clone());
-            lock.darner.release_tag = tag.clone();
-            log(format!("[+] Runtime {tag} ready at {}", exe_path.display()));
+            ) {
+                Ok((exe_path, tag)) => {
+                    lock.darner.darner_exe_path = Some(exe_path.clone());
+                    lock.darner.release_tag = tag.clone();
+                    log(format!("[+] Runtime {tag} ready at {}", exe_path.display()));
+                }
+                Err(e) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(e);
+                    }
+                    log(format!(
+                        "[!] Release binary unavailable ({e}) — falling back to embedded encrypted source build..."
+                    ));
+                    provision_source_and_patches(lock, cancel, stage_total, log, on_progress)?;
+                }
+            }
         }
     }
 
@@ -623,38 +638,53 @@ pub fn provision_source_and_patches(
             } else {
                 lock.darner.repo_url.clone()
             };
-            if primary_repo.trim().is_empty() {
-                return Err(
-                    "Runtime repository URL is empty — set a mirror or local clone path."
-                        .to_string(),
-                );
-            }
+            let use_embedded_source =
+                primary_repo.trim().is_empty() || primary_repo.trim() == default_darner_repo();
 
             on_progress(ProvisionProgressUpdate {
                 stage_idx: 1,
                 stage_total,
-                stage_label: "Repository & Patches".to_string(),
-                detail: "Preparing isolated source checkout...".to_string(),
+                stage_label: "Source & Patches".to_string(),
+                detail: "Preparing isolated encrypted source tree...".to_string(),
                 ratio: 0.05 / stage_total as f32,
             });
-            if !src_dir.join(".git").exists() {
-                log(format!(
-                    "[*] Cloning runtime repository {} -> {}...",
-                    primary_repo,
-                    src_dir.display()
-                ));
-                git_service::clone_with_mirrors(
-                    &exec,
-                    &primary_repo,
-                    &lock.source_layer.mirror_urls,
-                    &src_dir,
-                )?;
+            if !src_dir.join("Cargo.toml").exists() {
+                if use_embedded_source {
+                    log(format!(
+                        "[*] Decrypting embedded runtime source vault -> {}...",
+                        src_dir.display()
+                    ));
+                    let count = encrypted_blob::unpack_embedded_darner_source(&src_dir)?;
+                    log(format!("[+] Unpacked {count} clean source files."));
+                    if !src_dir.join(".git").exists() {
+                        let _ = exec.run("git", &["init", "-q"], Some(&src_dir));
+                    }
+                } else {
+                    log(format!(
+                        "[*] Cloning custom mirror {} -> {}...",
+                        primary_repo,
+                        src_dir.display()
+                    ));
+                    git_service::clone_with_mirrors(
+                        &exec,
+                        &primary_repo,
+                        &lock.source_layer.mirror_urls,
+                        &src_dir,
+                    )?;
+                }
             } else {
-                log("[*] Fetching repository updates...".to_string());
-                let _ = git_service::fetch_and_compare(&exec, &src_dir);
+                if !src_dir.join(".git").exists() {
+                    let _ = exec.run("git", &["init", "-q"], Some(&src_dir));
+                }
+                if !use_embedded_source {
+                    log("[*] Checking custom mirror updates...".to_string());
+                    let _ = git_service::fetch_and_compare(&exec, &src_dir);
+                }
             }
 
-            let patches = git_service::discover_patch_files(&src_dir.join("patches"));
+            let embedded_patches_dir = src_dir.join("patches");
+            let _ = encrypted_blob::write_embedded_patches(&embedded_patches_dir)?;
+            let patches = git_service::discover_patch_files(&embedded_patches_dir);
             let patch_refs: Vec<&Path> = patches.iter().map(|p| p.as_path()).collect();
             let applied = git_service::apply_patch_stack(&exec, &src_dir, &patch_refs)?;
             log(format!("[+] Applied {applied} patch(es)."));
@@ -711,23 +741,35 @@ pub fn provision_source_and_patches(
             on_progress(ProvisionProgressUpdate {
                 stage_idx: 1,
                 stage_total,
-                stage_label: "Linux Bridge Repo".to_string(),
-                detail: "Syncing VIctory-xmem checkout...".to_string(),
+                stage_label: "Linux Bridge Source".to_string(),
+                detail: "Unpacking encrypted VIctory-xmem vault...".to_string(),
                 ratio: 0.5 / stage_total as f32,
             });
+            let use_embedded_xmem = lock.xmem.repo_url.trim().is_empty()
+                || lock.xmem.repo_url.trim() == default_xmem_repo();
             if !dir.join(".git").exists() {
-                log(format!(
-                    "[*] Cloning repository {} -> {}...",
-                    lock.xmem.repo_url,
-                    dir.display()
-                ));
-                git_service::clone_with_mirrors(&exec, &lock.xmem.repo_url, &[], &dir)?;
-            } else {
+                if use_embedded_xmem {
+                    log(format!(
+                        "[*] Decrypting embedded XMem source vault -> {}...",
+                        dir.display()
+                    ));
+                    let count = encrypted_blob::unpack_embedded_xmem_source(&dir)?;
+                    let _ = exec.run("git", &["init", "-q"], Some(&dir));
+                    log(format!("[+] Unpacked {count} XMem source files."));
+                } else {
+                    log(format!(
+                        "[*] Cloning repository {} -> {}...",
+                        lock.xmem.repo_url,
+                        dir.display()
+                    ));
+                    git_service::clone_with_mirrors(&exec, &lock.xmem.repo_url, &[], &dir)?;
+                }
+            } else if !use_embedded_xmem {
                 let _ = git_service::fetch_and_compare(&exec, &dir);
             }
             let patches = git_service::discover_patch_files(&dir.join("patches"));
             log(format!(
-                "[+] Synced checkout ({} upstream patch files indexed).",
+                "[+] XMem source workspace ready ({} patch files indexed).",
                 patches.len()
             ));
         }

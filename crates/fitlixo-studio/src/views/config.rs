@@ -227,8 +227,10 @@ pub fn render_config<T: 'static>(
                         "DARNER_MENU_RES",
                         sv(sid::CFG_RES_PRIMARY),
                         opts_plain(&[
-                            ("1440p", "1440"),
+                            ("720p", "720"),
+                            ("1080p", "1080"),
                             ("1080p→1440p", "1080to1440"),
+                            ("1440p", "1440"),
                             ("4K", "4k"),
                         ]),
                         cx,

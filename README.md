@@ -15,13 +15,15 @@
 
 > **Clean-Room Notice:** This repository contains **zero** game files, **zero** proprietary SDK binaries, and **zero** third-party runtime code. You must supply your own legally dumped Xbox Series X|S package (`MicrosoftGame.config` + `.exe` + sibling `.dll`s).
 
-## Quick Install (Windows PowerShell)
+## Quick Install (Windows PowerShell, Direct .exe, or WinGet)
+
+Run the integrated repository bootstrapper in PowerShell (auto-downloads & verifies the signed release artifacts + registers `fitlixo` / `fitlixo-gui` in `PATH`):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://is.gd/EA0Vzm | iex"
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/aleffita/fitlixo-studio/main/scripts/fitlixo-studio.ps1 | iex"
 ```
 
-*(Public Gist: [fitlixo-studio.ps1](https://gist.github.com/aleffita/affbbb03612ba131eade1ea4fb589c09))*
+Or install directly from [GitHub Releases](https://github.com/aleffita/fitlixo-studio/releases/latest) (`fitlixo-studio.exe`) or WinGet (`winget install fitlixo.FitLixoStudio` / release `fitlixo-studio-winget-manifests.zip`).
 
 After setup, `fitlixo` is available globally in any terminal (`fitlixo`, `fitlixo-gui`, `fitlixo status`, `fitlixo play`).
 
@@ -29,7 +31,8 @@ After setup, `fitlixo` is available globally in any terminal (`fitlixo`, `fitlix
 
 | Feature | What It Does |
 |---|---|
-| **Triple-Runtime Hub** | Switch seamlessly between **Darner** (`tyr0nsur/Darner`), **VIctory-xmem** (`lobomfz/VIctory-xmem`), and **SourceLayer** (any custom D3D12 repo). |
+| **Zero-External-Vendor Vaults** | Encrypted self-contained source vaults (`assets/darner_source.flx`, `assets/xmem_source.flx`) + Boot Chain of Trust (`certs/keychain.json`) eliminating external upstream drift. |
+| **Typed IPC Telemetry Hooks** | Direct loopback NDJSON hooks (`FITLIXO_TELEMETRY_ADDR`) for live shader translation, pipeline warming, and runtime session state — zero CLI stdout scraping. |
 | **9-Page F1 Config Studio** | Visual editor for all 9 Darner F1 settings pages, 6 presets (`UltraPerformance`..`Max`), and `bindings.ini` — synced live to `darner-settings.txt`. |
 | **Clean-Room `--overlay` HUD** | Lightweight, transparent always-on-top GPUI Companion HUD with live GPU/CUDA telemetry & quick toggles. |
 | **Lyapunov & CUDA UVA Doctor** | Probes `nvcuda.dll` / `nvidia-smi` Compute Capability, Windows Commit headroom, DXCache 4 GB limit, and computes safe `DARNER_PIPELINE_WORKERS` + `KEEP_FREE`. |

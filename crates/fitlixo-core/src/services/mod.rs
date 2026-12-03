@@ -1,6 +1,7 @@
 pub mod cuda_uma;
 pub mod darner_service;
 pub mod git_service;
+pub mod ipc_telemetry;
 pub mod package_validator;
 pub mod provisioner;
 pub mod rig_doctor;

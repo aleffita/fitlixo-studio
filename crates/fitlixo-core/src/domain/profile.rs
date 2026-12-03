@@ -221,7 +221,14 @@ impl LaunchProfile {
         if !self.high_profile {
             args.push(format!("--{}", sv(sid::CLI_CONSOLE_COMPACT)));
         }
+        let mut res_env: Option<(&'static str, &'static str)> = None;
         match self.scaling_mode {
+            ScalingMode::Fixed(720) => {
+                if self.high_profile {
+                    args.push(format!("--{}", sv(sid::CLI_CONSOLE_COMPACT)));
+                }
+                res_env = Some(("DARNER_TARGET_RES", "720"));
+            }
             ScalingMode::Fixed(1440) => {
                 args.push("--res".to_string());
                 args.push("1440".to_string());
@@ -229,6 +236,7 @@ impl LaunchProfile {
             ScalingMode::Fixed(1080) => {
                 args.push("--res".to_string());
                 args.push("1080to1440".to_string());
+                res_env = Some(("DARNER_TARGET_RES", "1080"));
             }
             ScalingMode::Fixed(2160) => {
                 args.push("--res".to_string());
@@ -297,6 +305,9 @@ impl LaunchProfile {
         }
         if let Some(room) = texture_room_percent {
             env.insert("DARNER_TEXTURE_ROOM_PERCENT".to_string(), room.to_string());
+        }
+        if let Some((k, v)) = res_env {
+            env.insert(k.to_string(), v.to_string());
         }
         if let Some(wait_ms) = self.shader_wait_ms {
             env.insert("DARNER_PIPELINE_WAIT_MS".to_string(), wait_ms.to_string());
