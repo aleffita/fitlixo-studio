@@ -70,7 +70,6 @@ pub fn neon_button_gradient() -> gpui::Background {
         linear_color_stop(accent_magenta(), 0.0),
         linear_color_stop(accent_cyan(), 1.0),
     )
-    .into()
 }
 
 pub fn sunset_banner_gradient() -> gpui::Background {
@@ -79,5 +78,4 @@ pub fn sunset_banner_gradient() -> gpui::Background {
         linear_color_stop(rgb(0x1B0C2E), 0.0),
         linear_color_stop(rgb(0x2E1038), 1.0),
     )
-    .into()
 }
