@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Release Binary
+        run: cargo build --release -p fitlixo-studio
+      - name: Prepare Release Staging
+        shell: pwsh
+        run: |
+          New-Item -Path dist -ItemType Directory -Force | Out-Null
+          Copy-Item target\release\fitlixo-studio.exe dist\fitlixo-studio.exe
+          Copy-Item scripts\fitlixo-studio.ps1 dist\fitlixo-studio.ps1
+          Copy-Item certs\fitlixo-root.cer dist\fitlixo-root.cer
+          Copy-Item certs\fitlixo-master.json dist\fitlixo-master.json
+      - name: Sign Artifacts with fitlixo PKI
+        if: env.FITLIXO_SIGN_CERT_B64 != ''
+        env:
+          FITLIXO_SIGN_CERT_B64: ${{ secrets.FITLIXO_SIGN_CERT_B64 }}
+          FITLIXO_SIGN_CERT_PASSWORD: ${{ secrets.FITLIXO_SIGN_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "fitlixo-codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:FITLIXO_SIGN_CERT_B64))
+          .\scripts\pki\Sign-ReleaseArtifacts.ps1 -Files @("dist\fitlixo-studio.exe", "dist\fitlixo-studio.ps1") -PfxPath $pfx -Password $env:FITLIXO_SIGN_CERT_PASSWORD
+          .\scripts\pki\Verify-FitLixoTrust.ps1 -Files @("dist\fitlixo-studio.exe", "dist\fitlixo-studio.ps1")
+      - name: Package Zip & SHA256SUMS
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\fitlixo-studio.exe, dist\fitlixo-root.cer, dist\fitlixo-master.json -DestinationPath dist\fitlixo-studio-windows-x64.zip -Force
+          $sums = Get-ChildItem dist -File | ForEach-Object {
+            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          $sums | Set-Content -Path dist\SHA256SUMS.txt -Encoding ASCII
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/fitlixo-studio.exe
+            dist/fitlixo-studio-windows-x64.zip
+            dist/fitlixo-studio.ps1
+            dist/fitlixo-root.cer
+            dist/fitlixo-master.json
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

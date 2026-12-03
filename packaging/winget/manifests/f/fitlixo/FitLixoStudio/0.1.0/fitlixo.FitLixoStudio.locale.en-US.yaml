@@ -1,0 +1,20 @@
+PackageIdentifier: fitlixo.FitLixoStudio
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: fitlixo
+PublisherUrl: https://github.com/aleffita/fitlixo-studio
+PublisherSupportUrl: https://github.com/aleffita/fitlixo-studio/issues
+Author: Alef Oliveira
+PackageName: FitLixo Studio
+PackageUrl: https://github.com/aleffita/fitlixo-studio
+License: MIT
+LicenseUrl: https://github.com/aleffita/fitlixo-studio/blob/main/LICENSE
+ShortDescription: Synthwave GPUI desktop launcher, updater, and CLI shell for Xbox Series X|S PC runtime layers.
+Tags:
+  - launcher
+  - gpui
+  - rust
+  - synthwave
+  - cli
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

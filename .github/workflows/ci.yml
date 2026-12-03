@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  rust-core-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy -p fitlixo-core --all-targets -- -D warnings
+      - run: cargo test -p fitlixo-core
+      - run: bash tests/test_bash_cli.sh
+
+  windows-full-pyramid:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo build --release -p fitlixo-studio
+      - run: pwsh -NoProfile -ExecutionPolicy Bypass -File tests/Test-PsCli.ps1
+      - run: pwsh -NoProfile -ExecutionPolicy Bypass -File tests/Test-CleanRoom.ps1
