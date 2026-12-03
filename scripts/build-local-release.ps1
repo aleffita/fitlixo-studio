@@ -92,7 +92,7 @@ $marker = @{
     cert_variant = "local"
     keychain_epoch = 1
 }
-$marker | ConvertTo-Json -Indent 2 | Set-Content dist\build-marker.json -Encoding utf8
+$marker | ConvertTo-Json | Set-Content dist\build-marker.json -Encoding utf8
 Write-Host "[+] Build marker stamped: dist\build-marker.json"
 
 Write-Host ""

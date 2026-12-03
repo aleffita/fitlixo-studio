@@ -141,7 +141,8 @@ pub fn plan_gpu_split(total_chunks: usize, gpus: &[(u32, u64)]) -> Vec<GpuAssign
 /// The async background compile report: the dual-GPU fold + the norma
 /// verify + the O(1) boot lock (the DXC removed from the path).
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RetroCompileReport {    pub norma: ShaderNorma,
+pub struct RetroCompileReport {
+    pub norma: ShaderNorma,
     pub gpu_assignments: Vec<GpuAssignment>,
     pub elapsed_ms: u64,
     pub dxc_calls_eliminated: u64,

@@ -1,4 +1,4 @@
-﻿//! `precompile_pipeline.rs` — the full precompile/preprocess pipeline:
+//! `precompile_pipeline.rs` — the full precompile/preprocess pipeline:
 //! the shader norma (retro_compile), the BVH trees (the pre-compiled
 //! arrays the title ships), the BCPack depack, and the NVENC/HEVC/AV1
 //! audio/video decode — ALL via CUDA on the available GPUs, with the
@@ -88,7 +88,11 @@ pub struct PipelinePlan {
 /// compute; with NO second GPU, the primary runs the pre-compile in
 /// the gaps (the optimized precompile is even more important).
 pub fn build_pipeline_plan(gpus: &[GpuInfo]) -> PipelinePlan {
-    let primary = gpus.iter().find(|g| g.is_primary).map(|g| g.device_id).unwrap_or(0);
+    let primary = gpus
+        .iter()
+        .find(|g| g.is_primary)
+        .map(|g| g.device_id)
+        .unwrap_or(0);
     let secondary = gpus.iter().find(|g| !g.is_primary).map(|g| g.device_id);
     let integrated = gpus.iter().find(|g| g.is_integrated()).map(|g| g.device_id);
 
@@ -182,7 +186,10 @@ pub fn plan_bcpack_tasks(
         } else {
             preprocess_device
         };
-        assigned.push(BCPackTask { device_id: device, ..task.clone() });
+        assigned.push(BCPackTask {
+            device_id: device,
+            ..task.clone()
+        });
     }
     assigned
 }
@@ -219,7 +226,10 @@ pub fn plan_media_decode(
             } else {
                 task.device_id // the CPU fallback
             };
-            MediaDecodeTask { device_id: device, ..task.clone() }
+            MediaDecodeTask {
+                device_id: device,
+                ..task.clone()
+            }
         })
         .collect()
 }
@@ -261,11 +271,23 @@ mod tests {
     use super::*;
 
     fn gpu_primary() -> GpuInfo {
-        GpuInfo { device_id: 0, vram_mb: 6144, is_primary: true, sm_major: 7, sm_minor: 5 }
+        GpuInfo {
+            device_id: 0,
+            vram_mb: 6144,
+            is_primary: true,
+            sm_major: 7,
+            sm_minor: 5,
+        }
     }
 
     fn gpu_secondary() -> GpuInfo {
-        GpuInfo { device_id: 1, vram_mb: 4096, is_primary: false, sm_major: 6, sm_minor: 1 }
+        GpuInfo {
+            device_id: 1,
+            vram_mb: 4096,
+            is_primary: false,
+            sm_major: 6,
+            sm_minor: 1,
+        }
     }
 
     #[test]
@@ -378,7 +400,13 @@ mod tests {
         let gpus = vec![
             gpu_primary(),
             gpu_secondary(),
-            GpuInfo { device_id: 2, vram_mb: 1024, is_primary: false, sm_major: 7, sm_minor: 5 },
+            GpuInfo {
+                device_id: 2,
+                vram_mb: 1024,
+                is_primary: false,
+                sm_major: 7,
+                sm_minor: 5,
+            },
         ];
         let plan = build_pipeline_plan(&gpus);
         assert_eq!(plan.extra_device, Some(2));

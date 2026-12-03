@@ -1,3 +1,4 @@
+pub mod coprocessor;
 pub mod cuda_uma;
 pub mod darner_service;
 pub mod git_service;
@@ -7,6 +8,7 @@ pub mod precompile_pipeline;
 pub mod provisioner;
 pub mod retro_compile;
 pub mod rig_doctor;
+pub mod runtime_config_service;
 pub mod saves_manager;
 pub mod shader_recompiler;
 pub mod updater_service;

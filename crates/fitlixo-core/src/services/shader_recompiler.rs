@@ -254,7 +254,6 @@ pub fn run_darner_headless_preload(
 
     let mut cmd = Command::new(darner_exe);
     cmd.args(["preload", &pkg_str, "--used", "--jobs", &jobs_str])
-        .env("DARNER_KEEP_OLD_SHADERS", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(ref srv) = telemetry {
@@ -270,17 +269,16 @@ pub fn run_darner_headless_preload(
     if let Some(home) = darner_home {
         let tmp_dir = home.parent().unwrap_or(home).join("tmp");
         let _ = std::fs::create_dir_all(&tmp_dir);
-        cmd.env("DARNER_HOME", home)
-            .env(
-                "DARNER_STREAMLINE_DIR",
-                home.join("nvidia-sdk")
-                    .join("Streamline")
-                    .join("bin")
-                    .join("x64"),
-            )
-            .env("DARNER_FIDELITYFX_DIR", home.join("fidelityfx"))
-            .env("TMP", &tmp_dir)
-            .env("TEMP", &tmp_dir);
+        // The launcher passes ONE environment variable: the path of the config
+        // artifact. Every switch travels inside `darner.toml` (config-as-data;
+        // the runtime's own bridge materializes it at boot — patch 0006).
+        cmd.env(
+            "DARNER_CONFIG",
+            crate::services::runtime_config_service::config_path(home),
+        )
+        .env("DARNER_HOME", home)
+        .env("TMP", &tmp_dir)
+        .env("TEMP", &tmp_dir);
     }
 
     let mut child = cmd

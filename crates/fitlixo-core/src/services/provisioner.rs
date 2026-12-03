@@ -494,6 +494,7 @@ pub fn provision_full_stack(
     cancel: &AtomicBool,
     log: &mut dyn FnMut(String),
     on_progress: &mut dyn FnMut(ProvisionProgressUpdate),
+    use_local_artifact: bool,
 ) -> Result<(), String> {
     let runtime_root = lock.runtime_root();
     let stage_total = if include_mfg_unlocker { 5 } else { 4 };
@@ -518,7 +519,7 @@ pub fn provision_full_stack(
             .unwrap_or(Path::new("."))
             .join("dist")
             .join("build-marker.json");
-        let is_privileged_build = marker_path.exists();
+        let is_privileged_build = marker_path.exists() && use_local_artifact;
 
         let dist_dir = lock
             .build_cache_dir
@@ -559,7 +560,9 @@ pub fn provision_full_stack(
                             Some(dest_exe.clone())
                         }
                         Err(e) => {
-                            log(format!("[!] Local bundle decrypt failed: {e} — falling back to remote."));
+                            log(format!(
+                                "[!] Local bundle decrypt failed: {e} — falling back to remote."
+                            ));
                             None
                         }
                     }

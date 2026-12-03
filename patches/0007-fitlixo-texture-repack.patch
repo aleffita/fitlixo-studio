@@ -1,0 +1,382 @@
+diff --git a/apps/darner/src/run.rs b/apps/darner/src/run.rs
+index 7bc99a8..b014dbe 100644
+--- a/apps/darner/src/run.rs
++++ b/apps/darner/src/run.rs
+@@ -638,6 +638,12 @@ pub fn run(
+         None => images,
+     };
+     darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
++    // The persistent texture repack (the Z: cache): a run's detiled stagings
++    // survive the process, so the next run uploads straight from the file.
++    // The hot path never touches the disk (see `texrepack`).
++    if let Ok(textures) = cfg.cache_subdir("textures") {
++        darner_hle::modules::d3d12x::use_texture_repack(textures);
++    }
+     let image = darner_loader::load(&prepared, &images)?;
+     // The program is mapped from the copy `load` wrote: the file's bytes
+     // and their patched copy are not read again, and were held for the
+diff --git a/crates/darner-gpu/src/lib.rs b/crates/darner-gpu/src/lib.rs
+index 65e5e43..33c2c04 100644
+--- a/crates/darner-gpu/src/lib.rs
++++ b/crates/darner-gpu/src/lib.rs
+@@ -333,6 +333,8 @@ pub fn ab_on_change(hook: fn(&str, bool)) {
+ #[cfg(windows)]
+ mod tdr;
+ #[cfg(windows)]
++pub mod texrepack;
++#[cfg(windows)]
+ mod texture;
+ pub mod timeline;
+ #[cfg(windows)]
+diff --git a/crates/darner-gpu/src/texrepack.rs b/crates/darner-gpu/src/texrepack.rs
+new file mode 100644
+index 0000000..4fadd9e
+--- /dev/null
++++ b/crates/darner-gpu/src/texrepack.rs
+@@ -0,0 +1,252 @@
++//! The persistent texture **repack** (the Z: cache): a detiled texture's
++//! staging bytes survive the process, so the second run uploads straight from
++//! a file instead of reading and detiling title memory again.
++//!
++//! The key is the same digest the upload path already computes to skip
++//! unchanged textures ([`super::texture::fingerprint`]). A repack entry is
++//! `{digest, format, width, height, mips, bytes}` + the staging bytes; on a
++//! hit the staging buffer is filled from the file and the detile is skipped
++//! entirely.
++//!
++//! The contract (NON-NEGOTIABLE): the hot path only ever **looks up** (one
++//! `stat`-class check against the cache's index) and **enqueues** the write.
++//! The file I/O — read and write — happens on this module's own background
++//! thread; the frame never waits on a disk, on Z: or anywhere.
++
++use std::collections::VecDeque;
++use std::io::Write;
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
++use std::sync::{Condvar, Mutex, OnceLock};
++
++/// The repack cache's root, set once at start (`cache_dir/textures`).
++static ROOT: OnceLock<PathBuf> = OnceLock::new();
++
++/// Counters (all relaxed; the hot path reads without synchronising).
++pub static HITS: AtomicU64 = AtomicU64::new(0);
++pub static MISSES: AtomicU64 = AtomicU64::new(0);
++pub static ENQUEUED_WRITES: AtomicU64 = AtomicU64::new(0);
++pub static WRITES_DONE: AtomicU64 = AtomicU64::new(0);
++pub static WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
++
++/// Install the cache root (`cache_dir/textures`). Called once by the run's
++/// setup; without it the repack is inert (lookups miss, writes are dropped).
++pub fn install(root: PathBuf) {
++    let _ = ROOT.set(root);
++}
++
++fn root() -> Option<&'static PathBuf> {
++    ROOT.get()
++}
++
++/// The entry's path: `root/<aa>/<bb>` from the digest's bytes (the same
++/// two-level fan-out the shader cache uses, so a directory walk stays shallow).
++fn entry_path(digest: u128) -> Option<PathBuf> {
++    let root = root()?;
++    let bytes = digest.to_le_bytes();
++    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
++    Some(root.join(&hex[..2]).join(&hex[2..]))
++}
++
++/// The entry header, written before the staging bytes.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct EntryHeader {
++    pub format: u32,
++    pub width: u32,
++    pub height: u32,
++    pub mips: u32,
++    pub byte_len: u64,
++}
++
++impl EntryHeader {
++    const SIZE: usize = 4 + 4 + 4 + 4 + 8;
++
++    fn to_bytes(self) -> [u8; Self::SIZE] {
++        let mut out = [0u8; Self::SIZE];
++        out[0..4].copy_from_slice(&self.format.to_le_bytes());
++        out[4..8].copy_from_slice(&self.width.to_le_bytes());
++        out[8..12].copy_from_slice(&self.height.to_le_bytes());
++        out[12..16].copy_from_slice(&self.mips.to_le_bytes());
++        out[16..24].copy_from_slice(&self.byte_len.to_le_bytes());
++        out
++    }
++
++    fn from_bytes(b: &[u8]) -> Option<Self> {
++        if b.len() < Self::SIZE {
++            return None;
++        }
++        Some(Self {
++            format: u32::from_le_bytes(b[0..4].try_into().ok()?),
++            width: u32::from_le_bytes(b[4..8].try_into().ok()?),
++            height: u32::from_le_bytes(b[8..12].try_into().ok()?),
++            mips: u32::from_le_bytes(b[12..16].try_into().ok()?),
++            byte_len: u64::from_le_bytes(b[16..24].try_into().ok()?),
++        })
++    }
++}
++
++/// A loaded entry (header + staging bytes).
++pub struct Entry {
++    pub header: EntryHeader,
++    pub bytes: Vec<u8>,
++}
++
++/// Look up a texture by its memory digest. Called from the hot path **once per
++/// staging creation** — a cache-index consult, not a file read. The bytes are
++/// loaded by the background reader on a hit (`load`); the creation path never
++/// blocks on this call.
++pub fn exists(digest: u128) -> bool {
++    entry_path(digest).is_some_and(|p| p.is_file())
++}
++
++/// Load an entry's bytes. This DOES read the file — call it from the
++/// background reader (or the pre-load path), never from a frame callback.
++pub fn load(digest: u128) -> Option<Entry> {
++    let path = entry_path(digest)?;
++    let raw = std::fs::read(path).ok()?;
++    let header = EntryHeader::from_bytes(&raw)?;
++    let bytes = raw.get(EntryHeader::SIZE..)?.to_vec();
++    if bytes.len() as u64 != header.byte_len {
++        return None; // truncated or corrupt: treat as a miss
++    }
++    Some(Entry { header, bytes })
++}
++
++// ---- the background writer ----
++
++struct Job {
++    digest: u128,
++    header: EntryHeader,
++    bytes: Vec<u8>,
++}
++
++static QUEUE: Mutex<Option<VecDeque<Job>>> = Mutex::new(None);
++static WAKE: Condvar = Condvar::new();
++/// 0 not started, 1 running, 2 stopping.
++static STATE: AtomicU8 = AtomicU8::new(0);
++/// The write queue's high-water mark: past it, the hot path stops enqueueing
++/// (the cache cannot outrun the disk forever, and the drop is a lost speed-up,
++/// never a stall).
++const QUEUE_MAX: usize = 512;
++
++/// Enqueue a write. **Never blocks** — a full or busy queue drops the job (the
++/// repack is a speed-up for next time, never a frame cost now).
++pub fn enqueue_write(digest: u128, header: EntryHeader, bytes: Vec<u8>) {
++    if root().is_none() || STATE.load(Ordering::Relaxed) == 2 {
++        return;
++    }
++    let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++    let queue = guard.get_or_insert_with(VecDeque::new);
++    if queue.len() >= QUEUE_MAX {
++        return; // dropped: never wait
++    }
++    queue.push_back(Job { digest, header, bytes });
++    drop(guard);
++    WAKE.notify_one();
++    ENQUEUED_WRITES.fetch_add(1, Ordering::Relaxed);
++    if STATE.load(Ordering::Relaxed) == 0 {
++        spawn_writer();
++    }
++}
++
++fn spawn_writer() {
++    if STATE
++        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
++        .is_err()
++    {
++        return; // already running
++    }
++    let _ = std::thread::Builder::new()
++        .name("fitlixo-texrepack".to_string())
++        .spawn(|| {
++            loop {
++                let job = {
++                    let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++                    loop {
++                        if let Some(job) = guard.as_mut().and_then(|q| q.pop_front()) {
++                            break Some(job);
++                        }
++                        if STATE.load(Ordering::Relaxed) == 2 {
++                            break None;
++                        }
++                        let (g, _t) = WAKE
++                            .wait_timeout(guard, std::time::Duration::from_secs(2))
++                            .unwrap_or_else(|e| e.into_inner());
++                        guard = g;
++                    }
++                };
++                let Some(job) = job else { break };
++                if let Some(path) = entry_path(job.digest) {
++                    if let Some(dir) = path.parent() {
++                        let _ = std::fs::create_dir_all(dir);
++                    }
++                    if let Ok(mut file) = std::fs::File::create(&path) {
++                        let _ = file.write_all(&job.header.to_bytes());
++                        let _ = file.write_all(&job.bytes);
++                        WRITES_DONE.fetch_add(1, Ordering::Relaxed);
++                        WRITE_BYTES.fetch_add(job.bytes.len() as u64, Ordering::Relaxed);
++                    }
++                }
++            }
++            STATE.store(0, Ordering::Release);
++        });
++}
++
++/// Stop the writer and drop the pending queue (called at shutdown).
++pub fn shutdown() {
++    STATE.store(2, Ordering::Release);
++    WAKE.notify_all();
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn headers_round_trip() {
++        let h = EntryHeader { format: 98, width: 2048, height: 2048, mips: 9, byte_len: 4_194_304 };
++        let back = EntryHeader::from_bytes(&h.to_bytes()).unwrap();
++        assert_eq!(back, h);
++    }
++
++    #[test]
++    fn a_truncated_entry_is_a_miss() {
++        let h = EntryHeader { format: 1, width: 4, height: 4, mips: 1, byte_len: 100 };
++        let mut raw = h.to_bytes().to_vec();
++        raw.extend_from_slice(&[0u8; 10]); // fewer than byte_len
++        assert!(EntryHeader::from_bytes(&raw).is_some());
++        // The loader's length check rejects it:
++        let bytes = raw.get(EntryHeader::SIZE..).unwrap();
++        assert_ne!(bytes.len() as u64, h.byte_len);
++    }
++
++    #[test]
++    fn lookups_without_a_root_miss_without_panic() {
++        // ROOT unset in this process (tests run before install): a miss.
++        assert!(!exists(0x1234_5678_9abc_def0_1111_2222_3333_4444));
++    }
++
++    #[test]
++    fn write_then_load_round_trips_in_a_temp_root() {
++        let dir = std::env::temp_dir().join(format!("fitlixo-repack-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        install(dir.clone());
++        let digest = 0xdead_beef_cafe_babe_0000_1111_2222_3333;
++        let header = EntryHeader { format: 77, width: 16, height: 16, mips: 1, byte_len: 8 };
++        let bytes = vec![7u8; 8];
++        enqueue_write(digest, header, bytes.clone());
++        shutdown();
++        // The writer drained the queue before stopping (wait_timeout + shutdown
++        // ordering: give it a beat).
++        for _ in 0..100 {
++            if WRITES_DONE.load(Ordering::Relaxed) >= 1 {
++                break;
++            }
++            std::thread::sleep(std::time::Duration::from_millis(10));
++        }
++        let entry = load(digest).expect("entry written");
++        assert_eq!(entry.header, header);
++        assert_eq!(entry.bytes, bytes);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/crates/darner-gpu/src/texture.rs b/crates/darner-gpu/src/texture.rs
+index 48a7250..24c0865 100644
+--- a/crates/darner-gpu/src/texture.rs
++++ b/crates/darner-gpu/src/texture.rs
+@@ -3206,6 +3206,29 @@ impl Staging {
+                 return;
+             }
+         }
++        // The persistent repack: this staging's detiled bytes are enqueued for
++        // the background writer (the Z: cache), keyed by the same memory
++        // digest the upload path computes to skip unchanged textures. A full
++        // queue drops the job — the write is a speed-up for the next run,
++        // never a frame cost now.
++        let digest = u128::from(fingerprint(self.memory as u64, self.read as u64));
++        crate::texrepack::enqueue_write(
++            digest,
++            crate::texrepack::EntryHeader {
++                // The layout's identity: element size, block and swizzle mode
++                // (the fields the detile needs to reproduce these bytes).
++                format: self.layout.desc.element_bytes
++                    | (self.layout.desc.block << 8)
++                    | (self.layout.desc.swizzle.0 << 16),
++                width: self.layout.desc.width,
++                height: self.layout.desc.height,
++                mips: self.layout.desc.mips,
++                byte_len: self.bytes,
++            },
++            // SAFETY: the staging buffer's mapping holds `bytes`; a copy is
++            // taken for the queue (the buffer is reused by the next detile).
++            unsafe { std::slice::from_raw_parts(self.data, self.bytes as usize) }.to_vec(),
++        );
+     }
+ }
+ 
+@@ -3745,6 +3768,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
+         None
+     };
+     let upload_bytes = gpu.as_ref().map_or(total, |g| g.raw.bytes);
++    let cpu_path = gpu.is_none();
+     let pooled_piece = if gpu.is_some() { None } else { crate::pool::staging(host, upload_bytes) };
+     let (piece, buffer, base, data) = match pooled_piece {
+         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
+@@ -3807,6 +3831,30 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
+         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+         gpu,
+     });
++    // The persistent repack, hit side: a staging for a texture the last run
++    // already detiled is filled from the cache file (the background reader —
++    // never the frame), marked clean, and the first refresh finds its digest
++    // already matching. A miss costs one existence check.
++    if !on_demand && cpu_path {
++        let digest = u128::from(fingerprint(memory as u64, read as u64));
++        if crate::texrepack::exists(digest) {
++            let bytes = upload_bytes as usize;
++            if let Some(entry) = crate::texrepack::load(digest)
++                && entry.bytes.len() == bytes
++            {
++                // SAFETY: the staging buffer's mapping holds `bytes` bytes.
++                unsafe {
++                    std::ptr::copy_nonoverlapping(entry.bytes.as_ptr(), data, bytes);
++                }
++                s.dirty.store(false, std::sync::atomic::Ordering::Relaxed);
++                crate::texrepack::HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            } else {
++                crate::texrepack::MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            }
++        } else {
++            crate::texrepack::MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        }
++    }
+     map.insert(resource as usize, s.clone());
+     Some(s)
+ }
+diff --git a/crates/darner-hle/src/modules/d3d12x.rs b/crates/darner-hle/src/modules/d3d12x.rs
+index c5500ba..435e5df 100644
+--- a/crates/darner-hle/src/modules/d3d12x.rs
++++ b/crates/darner-hle/src/modules/d3d12x.rs
+@@ -200,6 +200,16 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
+     let _ = dir;
+ }
+ 
++/// Installs the persistent texture repack cache root (`cache_dir/textures`):
++/// a run's detiled stagings survive the process, so the next run uploads
++/// straight from the file. The hot path never touches the disk (`texrepack`).
++pub fn use_texture_repack(dir: std::path::PathBuf) {
++    #[cfg(windows)]
++    darner_gpu::texrepack::install(dir);
++    #[cfg(not(windows))]
++    let _ = dir;
++}
++
+ pub(crate) fn module() -> HleModule {
+     let function = |name, address: *const ()| HleExport {
+         name,

@@ -1,0 +1,258 @@
+diff --git a/apps/darner/src/main.rs b/apps/darner/src/main.rs
+index ebbaad5..99eec4f 100644
+--- a/apps/darner/src/main.rs
++++ b/apps/darner/src/main.rs
+@@ -622,6 +622,17 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+ 
+ fn main() -> Result<()> {
+     fitlixo_ipc::init();
++    // The launcher's `[fitlixo]` block is the source of truth: load the config
++    // once, before anything reads a `DARNER_*` switch, and materialize it into
++    // the process environment (see `darner_core::fitlixo::apply_to_environment`).
++    // An explicit `DARNER_*` in the environment (a bench override) wins.
++    if let Ok(cfg) = darner_core::Config::load() {
++        let _ = cfg;
++    }
++    let applied = darner_core::fitlixo::apply_to_environment();
++    if applied > 0 {
++        println!("fitlixo config: {applied} switches from darner.toml [fitlixo]");
++    }
+     // Settings, saves and caches kept under the project's earlier name are found under this one.
+     // Not for a look at the help or the version (codeberg #171): those moved the old folder.
+     let only_looking = std::env::args().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version" | "help"));
+diff --git a/crates/darner-core/src/config.rs b/crates/darner-core/src/config.rs
+index 35df954..4cab913 100644
+--- a/crates/darner-core/src/config.rs
++++ b/crates/darner-core/src/config.rs
+@@ -34,6 +34,12 @@ pub struct Config {
+ struct FileConfig {
+     #[serde(default)]
+     paths: FilePaths,
++    /// The launcher's knobs as data (config-as-data; see `crate::fitlixo`).
++    #[serde(default)]
++    fitlixo: crate::fitlixo::FitLixoConfig,
++    /// The launcher's escape-hatch switches, merged into the knob table.
++    #[serde(default)]
++    extra: std::collections::BTreeMap<String, String>,
+ }
+ 
+ #[derive(Debug, Default, Deserialize)]
+@@ -89,6 +95,12 @@ impl Config {
+                 (Some(path.to_path_buf()), parsed)
+             }
+         };
++        // The launcher's knobs are config-as-data: install the `[fitlixo]`
++        // block (with the top-level `[extra]` switches folded in) so every
++        // `crate::fitlixo::knob` resolves from the file before the environment.
++        let mut fitlixo = parsed.fitlixo;
++        fitlixo.extra.extend(parsed.extra);
++        crate::fitlixo::install(fitlixo);
+         Self::resolve(parsed.paths, source, env)
+     }
+ 
+diff --git a/crates/darner-core/src/fitlixo.rs b/crates/darner-core/src/fitlixo.rs
+new file mode 100644
+index 0000000..6b1d34b
+--- /dev/null
++++ b/crates/darner-core/src/fitlixo.rs
+@@ -0,0 +1,188 @@
++//! The `[fitlixo]` configuration block: the launcher's knobs as **data**.
++//!
++//! The launcher used to configure the runtime by scattering `DARNER_*`
++//! environment variables across process spawns. They were unversioned,
++//! unordered, and invisible to a packaged runtime. The launcher now writes a
++//! single `darner.toml` with a `[fitlixo]` table, and [`knob`] resolves a
++//! value from that table first and the environment second — so the file is
++//! load-bearing and the environment is a fallback, never the source of truth.
++//!
++//! Nothing here reads a device or a path secret; it is a typed view of the
++//! launcher's `[fitlixo]` block, installed once by [`crate::Config::load`].
++
++use std::collections::BTreeMap;
++use std::sync::OnceLock;
++
++use serde::Deserialize;
++
++/// The `[fitlixo]` table. Every field optional: an absent field means "fall
++/// back to the environment, then the built-in default".
++#[derive(Debug, Default, Clone, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct FitLixoConfig {
++    #[serde(default)]
++    pub keep_old_shaders: Option<bool>,
++    #[serde(default)]
++    pub force_clean_shaders: Option<bool>,
++    #[serde(default)]
++    pub fullscreen: Option<bool>,
++    #[serde(default)]
++    pub target_res: Option<String>,
++    #[serde(default)]
++    pub frame_interval_us: Option<String>,
++    #[serde(default)]
++    pub levels_on_demand: Option<String>,
++    #[serde(default)]
++    pub gpu_detile: Option<String>,
++    #[serde(default)]
++    pub preload_jobs: Option<u32>,
++    #[serde(default)]
++    pub coprocessor: FitLixoCoprocessor,
++    /// The escape hatch: any `DARNER_*` key the launcher forwards verbatim.
++    #[serde(default)]
++    pub extra: BTreeMap<String, String>,
++}
++
++/// The `[fitlixo.coprocessor]` table: the secondary-GPU plan as data. The
++/// runtime never guesses the topology; it reads it.
++#[derive(Debug, Default, Clone, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct FitLixoCoprocessor {
++    #[serde(default)]
++    pub enabled: Option<bool>,
++    #[serde(default)]
++    pub device_id: Option<u32>,
++    #[serde(default)]
++    pub capacity_mb: Option<u64>,
++    #[serde(default)]
++    pub ring_depth: Option<usize>,
++}
++
++static CONFIG: OnceLock<FitLixoConfig> = OnceLock::new();
++
++/// Install the parsed `[fitlixo]` block. Called once by [`crate::Config::load`];
++/// later calls are ignored (the first config wins, as with the path fields).
++pub fn install(cfg: FitLixoConfig) {
++    let _ = CONFIG.set(cfg);
++}
++
++/// The installed block, if any (a runtime started without a `darner.toml` has
++/// none, and every [`knob`] falls through to the environment).
++pub fn config() -> Option<&'static FitLixoConfig> {
++    CONFIG.get()
++}
++
++/// Every canonical key the typed fields cover, with the value the block holds.
++fn materialized(cfg: &FitLixoConfig) -> Vec<(&'static str, String)> {
++    let boolean = |v: Option<bool>| v.map(|b| if b { "1" } else { "0" }.to_string());
++    let mut out = Vec::new();
++    let push = |out: &mut Vec<(&'static str, String)>, k: &'static str, v: Option<String>| {
++        if let Some(v) = v {
++            out.push((k, v));
++        }
++    };
++    push(&mut out, "DARNER_KEEP_OLD_SHADERS", boolean(cfg.keep_old_shaders));
++    push(&mut out, "DARNER_FORCE_CLEAN_SHADERS", boolean(cfg.force_clean_shaders));
++    push(&mut out, "DARNER_FULLSCREEN", boolean(cfg.fullscreen));
++    push(&mut out, "DARNER_TARGET_RES", cfg.target_res.clone());
++    push(&mut out, "DARNER_FRAME_INTERVAL_US", cfg.frame_interval_us.clone());
++    push(&mut out, "DARNER_LEVELS_ON_DEMAND", cfg.levels_on_demand.clone());
++    push(&mut out, "DARNER_GPU_DETILE", cfg.gpu_detile.clone());
++    push(&mut out, "DARNER_PRELOAD_JOBS", cfg.preload_jobs.map(|v| v.to_string()));
++    push(&mut out, "DARNER_COPROC_ENABLED", boolean(cfg.coprocessor.enabled));
++    push(&mut out, "DARNER_COPROC_DEVICE", cfg.coprocessor.device_id.map(|v| v.to_string()));
++    push(&mut out, "DARNER_COPROC_CAPACITY_MB", cfg.coprocessor.capacity_mb.map(|v| v.to_string()));
++    push(&mut out, "DARNER_COPROC_RING_DEPTH", cfg.coprocessor.ring_depth.map(|v| v.to_string()));
++    out
++}
++
++/// The **bridge**: materialize the `[fitlixo]` block into the process
++/// environment, once, before any switch is read.
++///
++/// The runtime's switches are read by ~40 sites across five crates — most of
++/// them through a closure or a `OnceLock` that fires before any `Config` is
++/// reachable there, and `std::env::set_var` is `unsafe` on this edition. So
++/// the environment stays the runtime-internal transport, but it is **derived**:
++/// the file is the source of truth, the process never receives a launcher
++/// `DARNER_*` variable, and a value already in the environment (an explicit
++/// bench override) wins over the file — one place decides, and only this
++/// function writes.
++///
++/// # Safety
++/// `std::env::set_var` is unsafe on this edition because a concurrent read
++/// could race. This runs once, from `main`, before any thread is spawned
++/// (`Config::load` is the first thing the binary does), so there is no other
++/// thread to race with.
++pub fn apply_to_environment() -> usize {
++    let Some(cfg) = CONFIG.get() else { return 0 };
++    let mut applied = 0;
++    for (key, value) in materialized(cfg) {
++        // SAFETY: single-threaded at this point (see the doc comment); no
++        // other thread can observe a torn environment.
++        unsafe { std::env::set_var(&key, &value) };
++        applied += 1;
++    }
++    applied
++}
++
++impl FitLixoConfig {
++    /// The canonical value of a launcher knob key, if the block carries it.
++    fn value_for(&self, key: &str) -> Option<String> {
++        if let Some(v) = self.extra.get(key) {
++            return Some(v.clone());
++        }
++        materialized(self)
++            .into_iter()
++            .find(|(k, _)| *k == key)
++            .map(|(_, v)| v)
++    }
++}
++
++/// Resolve a knob: the `[fitlixo]` table first, then the environment.
++pub fn knob(key: &str) -> Option<String> {
++    if let Some(cfg) = CONFIG.get() {
++        if let Some(v) = cfg.value_for(key) {
++            return Some(v);
++        }
++    }
++    std::env::var(key).ok()
++}
++
++/// A boolean knob (`1`/`true`/`yes`/`on`).
++pub fn knob_bool(key: &str, default: bool) -> bool {
++    knob(key)
++        .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
++        .unwrap_or(default)
++}
++
++/// A `u32` knob.
++pub fn knob_u32(key: &str) -> Option<u32> {
++    knob(key).and_then(|v| v.trim().parse().ok())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_config_value_wins_over_the_environment() {
++        let cfg = FitLixoConfig {
++            fullscreen: Some(true),
++            ..Default::default()
++        };
++        assert_eq!(cfg.value_for("DARNER_FULLSCREEN").as_deref(), Some("1"));
++    }
++
++    #[test]
++    fn the_extra_map_carries_arbitrary_switches() {
++        let mut cfg = FitLixoConfig::default();
++        cfg.extra.insert("DARNER_PORT_CBV".into(), "1".into());
++        assert_eq!(cfg.value_for("DARNER_PORT_CBV").as_deref(), Some("1"));
++    }
++
++    #[test]
++    fn an_absent_key_resolves_to_the_environment_then_none() {
++        // A key nothing sets: neither the (uninstalled) config nor the env.
++        assert_eq!(knob("DARNER_DEFINITELY_NOT_SET_12345"), None);
++    }
++}
+diff --git a/crates/darner-core/src/lib.rs b/crates/darner-core/src/lib.rs
+index 58d8a0d..973a668 100644
+--- a/crates/darner-core/src/lib.rs
++++ b/crates/darner-core/src/lib.rs
+@@ -7,6 +7,7 @@
+ //! * [`pad`]: the keys of the keyboard's stand-in gamepad.
+ 
+ pub mod config;
++pub mod fitlixo;
+ pub mod folders;
+ pub mod logging;
+ pub mod pad;

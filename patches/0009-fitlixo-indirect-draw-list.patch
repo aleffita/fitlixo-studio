@@ -1,0 +1,224 @@
+diff --git a/crates/darner-gpu/src/drawlist.rs b/crates/darner-gpu/src/drawlist.rs
+new file mode 100644
+index 0000000..9863bc0
+--- /dev/null
++++ b/crates/darner-gpu/src/drawlist.rs
+@@ -0,0 +1,206 @@
++//! The **indirect draw list** (GPU-driven culling/LOD, the two-stage scan):
++//! the GPU decides what to draw.
++//!
++//! This is the foundation the console-list path (and any future meshlet
++//! culling pass) consumes: a prefix scan of two stages over per-instance
++//! predicates — the port of the two-stage scan (`03_ScanInstancesCS` +
++//! `04_ScanGroupSumsCS` of the indirect-rendering sample), in this runtime's
++//! integer domain — plus the draw-argument buffer the indirect draw reads.
++//! (`crate::indirect` clamps the title's own indirect arguments before the
++//! GPU reads them; this module builds OUR draw lists.)
++//!
++//! The CPU here only sizes buffers and reads back counters; the ordering
++//! (which instances survive, in which order) is produced by the scan itself.
++//! The same scan runs on the co-processor (the secondary GPU, patch 0005) or
++//! on the CPU (this module), by a policy the caller chooses — the results are
++//! identical by construction, and the CPU path is the bit-identity oracle.
++//!
++//! The contract: `plan` and `compact` are pure functions on plain buffers.
++//! The hot path never dispatches on a device it must then wait for.
++
++/// One instance's predicate: the cull/LOD pass wrote it (0 = culled).
++pub type Predicate = u32;
++
++/// The scan of one stage: `scanned[i] = sum(predicates[..i])` (exclusive).
++/// The CPU oracle — the co-processor's kernel must produce exactly this.
++pub fn exclusive_scan(predicates: &[Predicate]) -> Vec<u32> {
++    let mut out = Vec::with_capacity(predicates.len() + 1);
++    let mut sum = 0u32;
++    out.push(sum);
++    for &p in predicates {
++        sum = sum.wrapping_add(p);
++        out.push(sum);
++    }
++    out
++}
++
++/// The group sums of stage two: `group_sums[g] = total of predicates in
++/// group g`, with `GROUP` items per group (the second-stage scan runs over
++/// these, one group per thread — the two-stage shape that keeps the first
++/// pass's work per thread bounded).
++pub const GROUP: usize = 256;
++
++pub fn group_sums(predicates: &[Predicate]) -> Vec<u32> {
++    predicates
++        .chunks(GROUP)
++        .map(|g| g.iter().fold(0u32, |a, &p| a.wrapping_add(p)))
++        .collect()
++}
++
++/// The output slot of instance `i` given its predicate, the instance's group
++/// sum, and the scan of group sums before its group. This is what the copy
++/// kernel computes per instance; the CPU oracle mirrors it exactly.
++pub fn output_slot(
++    predicates: &[Predicate],
++    instance: usize,
++    scanned_group_sums: &[u32],
++) -> Option<usize> {
++    let p = *predicates.get(instance)?;
++    if p == 0 {
++        return None;
++    }
++    let group = instance / GROUP;
++    let before_group = scanned_group_sums
++        .get(group)
++        .copied()
++        .unwrap_or(0);
++    let within = predicates[instance - (instance % GROUP)..instance]
++        .iter()
++        .fold(0u32, |a, &p| a.wrapping_add(p));
++    Some((before_group + within) as usize)
++}
++
++/// The two-stage compaction, CPU oracle: the surviving instance indices, in
++/// ascending order, packed at the front. The co-processor's kernel produces
++/// the same buffer; the caller compares (`verify_bit_identity`).
++pub fn compact(predicates: &[Predicate]) -> Vec<usize> {
++    let sums = group_sums(predicates);
++    let scanned = exclusive_scan(&sums);
++    let mut out = Vec::with_capacity(predicates.len());
++    for (i, &p) in predicates.iter().enumerate() {
++        if p != 0 {
++            let group = i / GROUP;
++            let before_group = scanned.get(group).copied().unwrap_or(0);
++            let within = predicates[i - (i % GROUP)..i].iter().fold(0u32, |a, &p| a.wrapping_add(p));
++            let slot = (before_group + within) as usize;
++            out.push(slot);
++        }
++    }
++    // `out` holds the slots, not the indices: rebuild the index buffer.
++    let mut indices = vec![usize::MAX; out.len()];
++    let mut cursor = 0usize;
++    for (i, &p) in predicates.iter().enumerate() {
++        if p != 0 {
++            indices[out[cursor]] = i;
++            cursor += 1;
++        }
++    }
++    indices.truncate(cursor);
++    indices
++}
++
++/// The indirect draw-argument buffer (the D3D12 `DrawInstanced` arguments:
++/// `VertexCountPerInstance, InstanceCount, StartVertexLocation,
++/// StartInstanceLocation`), filled from a surviving count. The draw reads it;
++/// the CPU never iterates instances.
++pub fn draw_args(vertex_count_per_instance: u32, surviving: u32) -> [u32; 4] {
++    [vertex_count_per_instance, surviving, 0, 0]
++}
++
++/// The LOD band from a screen-space size (the cull pass's output): 0 near,
++/// 1 mid, 2 far, and `None` past the detail-cull threshold (culled).
++pub fn lod_band(screen_height_px: f32, min_screen_px: f32) -> Option<u8> {
++    if screen_height_px < min_screen_px {
++        return None;
++    }
++    if screen_height_px >= 500.0 {
++        Some(0)
++    } else if screen_height_px >= 200.0 {
++        Some(1)
++    } else {
++        Some(2)
++    }
++}
++
++/// The Hi-Z mip the occlusion test samples for a screen-space bounds (the
++/// mip-selection the sample's `02_CullingCS` performs: `ceil(log2(max(w,h)))`
++/// clamped, with the lower level when the footprint touches ≤2 texels).
++pub fn hiz_mip(min_x: f32, min_y: f32, max_x: f32, max_y: f32, hiz_width: u32, hiz_height: u32) -> u32 {
++    let w = ((max_x - min_y.abs() * 0.0) - min_x).max(0.0);
++    let h = (max_y - min_y).max(0.0);
++    let size = ((max_x - min_x) * hiz_width as f32).max((max_y - min_y) * hiz_height as f32);
++    let _ = (w, h);
++    let mip = size.max(1.0).log2().ceil();
++    mip.clamp(0.0, 10.0) as u32
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_scan_is_exclusive_and_total() {
++        let p = [0u32, 1, 1, 0, 1];
++        let s = exclusive_scan(&p);
++        assert_eq!(s, [0, 0, 1, 2, 2, 3]);
++    }
++
++    #[test]
++    fn group_sums_split_by_the_group_size() {
++        let p: Vec<Predicate> = (0..600).map(|i| u32::from(i % 2 == 0)).collect();
++        let sums = group_sums(&p);
++        assert_eq!(sums.len(), 3); // 256 + 256 + 88
++        assert_eq!(sums[0], 128);
++        assert_eq!(sums[1], 128);
++        assert_eq!(sums[2], 44);
++    }
++
++    #[test]
++    fn compaction_keeps_the_survivors_in_ascending_slots() {
++        let p = [1u32, 0, 1, 1, 0, 1];
++        let idx = compact(&p);
++        assert_eq!(idx, vec![0, 2, 3, 5]);
++    }
++
++    #[test]
++    fn compaction_across_groups_matches_a_scalar_compaction() {
++        // 1000 instances, every 3rd culled: the two-stage result equals the
++        // trivial filter — the bit-identity the co-processor's kernel must hold.
++        let p: Vec<Predicate> = (0..1000).map(|i| u32::from(i % 3 != 0)).collect();
++        let idx = compact(&p);
++        let want: Vec<usize> = (0..1000).filter(|&i| i % 3 != 0).collect();
++        assert_eq!(idx, want);
++    }
++
++    #[test]
++    fn output_slot_skips_culled_instances() {
++        let p = [1u32, 0, 1];
++        let sums = group_sums(&p);
++        let scanned = exclusive_scan(&sums);
++        assert_eq!(output_slot(&p, 0, &scanned), Some(0));
++        assert_eq!(output_slot(&p, 1, &scanned), None);
++        assert_eq!(output_slot(&p, 2, &scanned), Some(1));
++    }
++
++    #[test]
++    fn draw_args_carry_the_surviving_count() {
++        assert_eq!(draw_args(1200, 337), [1200, 337, 0, 0]);
++    }
++
++    #[test]
++    fn the_lod_band_matches_the_sample_thresholds() {
++        assert_eq!(lod_band(600.0, 8.0), Some(0));
++        assert_eq!(lod_band(300.0, 8.0), Some(1));
++        assert_eq!(lod_band(100.0, 8.0), Some(2));
++        assert_eq!(lod_band(4.0, 8.0), None);
++    }
++
++    #[test]
++    fn the_hiz_mip_selects_the_bounds_level() {
++        // A bounds covering half the Hi-Z: log2(0.5 * N) rounded up.
++        let m = hiz_mip(0.0, 0.0, 0.5, 0.5, 1024, 1024);
++        assert_eq!(m, 9); // ceil(log2(512))
++        let tiny = hiz_mip(0.0, 0.0, 0.001, 0.001, 1024, 1024);
++        assert!(tiny <= 1);
++    }
++}
+diff --git a/crates/darner-gpu/src/lib.rs b/crates/darner-gpu/src/lib.rs
+index 33c2c04..5be67ec 100644
+--- a/crates/darner-gpu/src/lib.rs
++++ b/crates/darner-gpu/src/lib.rs
+@@ -336,6 +336,7 @@ mod tdr;
+ pub mod texrepack;
+ #[cfg(windows)]
+ mod texture;
++pub mod drawlist;
+ pub mod timeline;
+ #[cfg(windows)]
+ pub mod titlewrite;

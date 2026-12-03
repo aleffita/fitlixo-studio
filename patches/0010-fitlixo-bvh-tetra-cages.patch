@@ -1,0 +1,259 @@
+diff --git a/crates/darner-gpu/src/bvhcage.rs b/crates/darner-gpu/src/bvhcage.rs
+new file mode 100644
+index 0000000..0b8a7c4
+--- /dev/null
++++ b/crates/darner-gpu/src/bvhcage.rs
+@@ -0,0 +1,241 @@
++//! The **tetrahedral cages** for animated-geometry ray tracing (AMD GPUOpen /
++//! HPG 2026, the port of the runtime's `tetra_cage` probe): animate the cage,
++//! not the mesh. The dense mesh and its BLAS stay static and shared; a small
++//! tetrahedral cage deforms every frame, and the intersection transforms the
++//! ray back into the static reference frame before testing the dense
++//! triangles.
++//!
++//! What this replaces, measured on the reference demo: per-frame BLAS
++//! rebuilds over every animated object (tens of GB of BVH, hundreds of
++//! milliseconds) become a cage-deform of a few dozen floats per object plus a
++//! static BLAS the whole scene shares.
++//!
++//! This module is the pure geometry (no device): the 3×4 rest→deformed
++//! affine per cage cell, the mini-BLAS key that lets identical rest-pose
++//! topologies share one built BVH, and the instance bake. The deform runs on
++//! the co-processor in batch (`CoprocKind::BvhBuild`); the CPU oracle here is
++//! the bit-identity reference.
++
++/// One triangle of a mini-BLAS (the dense geometry a cage cell covers).
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Tri {
++    pub a: [f32; 3],
++    pub b: [f32; 3],
++    pub c: [f32; 3],
++}
++
++/// A tetrahedral cage cell: its rest pose, its deformed pose, and the dense
++/// triangles it wraps (which belong to the shared static BLAS, not to the
++/// frame).
++#[derive(Clone, Debug, PartialEq)]
++pub struct CageCell {
++    pub rest: [[f32; 3]; 4],
++    pub deformed: [[f32; 3]; 4],
++    pub instance_id: u32,
++}
++
++#[inline]
++fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
++    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
++}
++
++#[inline]
++fn det3(c0: [f32; 3], c1: [f32; 3], c2: [f32; 3]) -> f32 {
++    c0[0] * (c1[1] * c2[2] - c1[2] * c2[1])
++        - c1[0] * (c0[1] * c2[2] - c0[2] * c2[1])
++        + c2[0] * (c0[1] * c1[2] - c0[2] * c1[1])
++}
++
++/// Invert a 3×3 matrix whose columns are `c0, c1, c2`. `None` if singular.
++fn inv3_cols(c0: [f32; 3], c1: [f32; 3], c2: [f32; 3]) -> Option<[[f32; 3]; 3]> {
++    let d = det3(c0, c1, c2);
++    if d.abs() < 1e-8 {
++        return None;
++    }
++    let inv_d = 1.0 / d;
++    Some([
++        [
++            (c1[1] * c2[2] - c1[2] * c2[1]) * inv_d,
++            (c2[0] * c1[2] - c1[0] * c2[2]) * inv_d,
++            (c1[0] * c2[1] - c2[0] * c1[1]) * inv_d,
++        ],
++        [
++            (c2[1] * c0[2] - c0[1] * c2[2]) * inv_d,
++            (c0[0] * c2[2] - c2[0] * c0[2]) * inv_d,
++            (c2[0] * c0[1] - c0[0] * c1[1]) * inv_d,
++        ],
++        [
++            (c0[1] * c1[2] - c1[1] * c0[2]) * inv_d,
++            (c1[0] * c0[2] - c0[0] * c1[2]) * inv_d,
++            (c0[0] * c1[1] - c1[0] * c0[1]) * inv_d,
++        ],
++    ])
++}
++
++/// The exact 3×4 row-major affine `M` mapping `rest` → `deformed`:
++/// `M * [x,y,z,1]ᵀ` maps the rest tetrahedron's corners onto the deformed
++/// ones. `None` for a degenerate (zero-volume) rest cage.
++pub fn bake_rest_to_deformed(rest: &[[f32; 3]; 4], deformed: &[[f32; 3]; 4]) -> Option<[[f32; 4]; 3]> {
++    let rc0 = sub3(rest[1], rest[0]);
++    let rc1 = sub3(rest[2], rest[0]);
++    let rc2 = sub3(rest[3], rest[0]);
++    let r_inv = inv3_cols(rc0, rc1, rc2)?;
++
++    let dc0 = sub3(deformed[1], deformed[0]);
++    let dc1 = sub3(deformed[2], deformed[0]);
++    let dc2 = sub3(deformed[3], deformed[0]);
++
++    let mut a = [[0.0f32; 3]; 3];
++    for row in 0..3 {
++        for col in 0..3 {
++            a[row][col] = dc0[row] * r_inv[0][col]
++                + dc1[row] * r_inv[1][col]
++                + dc2[row] * r_inv[2][col];
++        }
++    }
++    let mut out = [[0.0f32; 4]; 3];
++    for row in 0..3 {
++        let ar0 = a[row][0] * rest[0][0] + a[row][1] * rest[0][1] + a[row][2] * rest[0][2];
++        out[row] = [a[row][0], a[row][1], a[row][2], deformed[0][row] - ar0];
++    }
++    Some(out)
++}
++
++/// Apply the baked affine to a point (the ray-transform of the intersection
++/// shader, CPU oracle).
++pub fn apply(m: &[[f32; 4]; 3], p: [f32; 3]) -> [f32; 3] {
++    [
++        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
++        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
++        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
++    ]
++}
++
++/// A mini-BLAS topology key: identical rest-pose cages (the common case —
++/// the same bush planted ten thousand times) share ONE built BVH. The key is
++/// the FNV-1a over the triangles' bit patterns (integer domain, no floats
++/// hashed through a generic float hash).
++pub fn mini_blas_key(tris: &[Tri]) -> (u64, u64) {
++    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
++    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
++    for t in tris {
++        for v in [t.a, t.b, t.c] {
++            for f in v {
++                h1 = (h1 ^ u64::from(f.to_bits())) * 0x100_0000_01b3;
++                h2 = (h2.rotate_left(17) ^ u64::from(f.to_bits())) * 0x0100_0000_01b3;
++            }
++        }
++    }
++    (h1 ^ (h1 >> 31), h2 ^ (h2 >> 33))
++}
++
++/// The AABB of the deformed cage (the instance bounds the top-level BLAS
++/// holds; grown by the cage's own motion margin).
++pub fn deformed_bounds(cell: &CageCell) -> ([f32; 3], [f32; 3]) {
++    let mut lo = [f32::MAX; 3];
++    let mut hi = [f32::MIN; 3];
++    for p in cell.deformed {
++        for c in 0..3 {
++            lo[c] = lo[c].min(p[c]);
++            hi[c] = hi[c].max(p[c]);
++        }
++    }
++    (lo, hi)
++}
++
++/// The transform matrix as a flattened row-major 12-float instance record
++/// (what the top-level BLAS's instance holds).
++pub fn instance_record(m: &[[f32; 4]; 3], instance_id: u32) -> [f32; 13] {
++    let mut out = [0.0f32; 13];
++    for (i, row) in m.iter().enumerate() {
++        out[i * 4..i * 4 + 4].copy_from_slice(row);
++    }
++    out[12] = f32::from_bits(u32::from(instance_id));
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn identity() -> [[f32; 3]; 4] {
++        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
++    }
++
++    #[test]
++    fn the_identity_cage_bakes_the_identity_transform() {
++        let rest = identity();
++        let m = bake_rest_to_deformed(&rest, &rest).expect("non-degenerate");
++        for p in [[0.5, 0.25, 0.125], [0.0, 0.0, 0.0], [0.9, 0.9, 0.9]] {
++            let q = apply(&m, p);
++            assert!((q[0] - p[0]).abs() < 1e-6);
++            assert!((q[1] - p[1]).abs() < 1e-6);
++            assert!((q[2] - p[2]).abs() < 1e-6);
++        }
++    }
++
++    #[test]
++    fn a_translation_cage_maps_the_rest_corners_onto_the_deformed_ones() {
++        let rest = identity();
++        let mut deformed = rest;
++        for p in &mut deformed {
++            p[0] += 10.0;
++            p[1] += 2.0;
++            p[2] -= 3.0;
++        }
++        let m = bake_rest_to_deformed(&rest, &deformed).expect("non-degenerate");
++        for (r, d) in rest.iter().zip(deformed.iter()) {
++            let q = apply(&m, *r);
++            assert!((q[0] - d[0]).abs() < 1e-5, "{q:?} vs {d:?}");
++            assert!((q[1] - d[1]).abs() < 1e-5);
++            assert!((q[2] - d[2]).abs() < 1e-5);
++        }
++    }
++
++    #[test]
++    fn a_degenerate_cage_is_refused() {
++        // All four corners on a line: zero volume.
++        let rest = [[0.0; 3]; 4];
++        assert!(bake_rest_to_deformed(&rest, &rest).is_none());
++    }
++
++    #[test]
++    fn a_rotation_cage_maps_corners_exactly() {
++        // Rotate the cage 90° about z: (1,0,0) → (0,1,0).
++        let rest = identity();
++        let deformed = [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
++        let m = bake_rest_to_deformed(&rest, &deformed).expect("non-degenerate");
++        let q = apply(&m, [1.0, 0.0, 0.0]);
++        assert!((q[0] - 0.0).abs() < 1e-5);
++        assert!((q[1] - 1.0).abs() < 1e-5);
++    }
++
++    #[test]
++    fn identical_topologies_share_one_key() {
++        let a = [Tri { a: [0.0; 3], b: [1.0, 0.0, 0.0], c: [0.0, 1.0, 0.0] }];
++        let b = [Tri { a: [0.0; 3], b: [1.0, 0.0, 0.0], c: [0.0, 1.0, 0.0] }];
++        assert_eq!(mini_blas_key(&a), mini_blas_key(&b));
++        let c = [Tri { a: [0.0; 3], b: [2.0, 0.0, 0.0], c: [0.0, 1.0, 0.0] }];
++        assert_ne!(mini_blas_key(&a), mini_blas_key(&c));
++    }
++
++    #[test]
++    fn bounds_wrap_the_deformed_pose() {
++        let cell = CageCell {
++            rest: identity(),
++            deformed: [[0.0; 3], [2.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 4.0]],
++            instance_id: 7,
++        };
++        let (lo, hi) = deformed_bounds(&cell);
++        assert_eq!(lo, [0.0, 0.0, 0.0]);
++        assert_eq!(hi, [2.0, 3.0, 4.0]);
++    }
++
++    #[test]
++    fn the_instance_record_flattens_the_affine() {
++        let m = bake_rest_to_deformed(&identity(), &identity()).unwrap();
++        let rec = instance_record(&m, 42);
++        assert_eq!(rec[0..3], m[0][0..3]);
++        assert_eq!(rec[12], f32::from_bits(42));
++    }
++}
+diff --git a/crates/darner-gpu/src/lib.rs b/crates/darner-gpu/src/lib.rs
+index 5be67ec..d3830a2 100644
+--- a/crates/darner-gpu/src/lib.rs
++++ b/crates/darner-gpu/src/lib.rs
+@@ -336,6 +336,7 @@ mod tdr;
+ pub mod texrepack;
+ #[cfg(windows)]
+ mod texture;
++pub mod bvhcage;
+ pub mod drawlist;
+ pub mod timeline;
+ #[cfg(windows)]

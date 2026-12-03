@@ -270,29 +270,17 @@ impl LaunchProfile {
         if preload {
             args.push("--preload".to_string());
         }
-        if self.fullscreen {
-            args.push("--set".to_string());
-            args.push("DARNER_FULLSCREEN=1".to_string());
-        }
         let mut env = BTreeMap::new();
         if let Some(home) = darner_home {
-            env.insert("DARNER_HOME".to_string(), home.display().to_string());
+            // The launcher passes ONE environment variable: the path of the
+            // config artifact. Every switch travels inside `darner.toml`
+            // (config-as-data; the runtime's bridge materializes it at boot).
             env.insert(
-                "DARNER_STREAMLINE_DIR".to_string(),
-                home.join("nvidia-sdk")
-                    .join("Streamline")
-                    .join("bin")
-                    .join("x64")
+                "DARNER_CONFIG".to_string(),
+                home.join(crate::services::runtime_config_service::CONFIG_FILE)
                     .display()
                     .to_string(),
             );
-            env.insert(
-                "DARNER_FIDELITYFX_DIR".to_string(),
-                home.join("fidelityfx").display().to_string(),
-            );
-        }
-        if self.fullscreen {
-            env.insert("DARNER_FULLSCREEN".to_string(), "1".to_string());
         }
         if !prompts_mode.trim().is_empty() {
             env.insert(
@@ -356,7 +344,13 @@ mod tests {
                 .any(|a| a == "--console" || a == "--fullscreen")
         );
         assert!(dargs.contains(&format!("--{}", sv(sid::CLI_CONSOLE_COMPACT))));
-        assert!(denv.contains_key("DARNER_STREAMLINE_DIR"));
-        assert!(denv.contains_key("DARNER_FIDELITYFX_DIR"));
+        // The launcher passes exactly one path variable: the config artifact.
+        // The switches travel inside `darner.toml`.
+        assert_eq!(
+            denv.get("DARNER_CONFIG").map(String::as_str),
+            Some("Z:\\Cache\\home\\darner.toml")
+        );
+        assert!(!denv.contains_key("DARNER_STREAMLINE_DIR"));
+        assert!(!denv.contains_key("DARNER_FIDELITYFX_DIR"));
     }
 }

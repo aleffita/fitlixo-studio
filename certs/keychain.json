@@ -19,6 +19,15 @@
       "nonce_hex": "c4adc2be980787f9f8eec19f",
       "wrapped_kek_hex": "95b91666b4c1a0bf2c06ee93d40bd0c6095ee15c69f51aa95be5de6710298c8a32447168072e61257880c36d9a093338",
       "link_sha256": "9072b009d9506c32b7510c93decb39d8d71fd4e51df49b479dc9cd6f01b76c0f"
+    },
+    {
+      "epoch": 3,
+      "release_tag": "local-20261203-135542",
+      "created_utc": "2026-12-03T16:55:42.950393+00:00",
+      "prev_link_sha256": "9072b009d9506c32b7510c93decb39d8d71fd4e51df49b479dc9cd6f01b76c0f",
+      "nonce_hex": "564f27b7e225b4dea2210741",
+      "wrapped_kek_hex": "8b964ecf306d47fc7a83c8f7bbf0e4cbc1fcfe5cb686680a73ec152414c6ab07f1c777706f50de462908b167f43efb2e",
+      "link_sha256": "765f34c44ff8edffa47ea9bc5e34cb1af2c5b3f7777e7feb28db6387e8b4cf00"
     }
   ]
 }

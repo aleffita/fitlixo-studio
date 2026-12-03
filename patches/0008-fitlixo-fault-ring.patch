@@ -1,0 +1,136 @@
+diff --git a/crates/darner-hle/src/modules/faultring.rs b/crates/darner-hle/src/modules/faultring.rs
+new file mode 100644
+index 0000000..99120b4
+--- /dev/null
++++ b/crates/darner-hle/src/modules/faultring.rs
+@@ -0,0 +1,102 @@
++//! The title's **fault ring**: the pages the title touched while their view
++//! was still lazy, as data for the prefetcher.
++//!
++//! On the console, touching a page the title's memory has no physical page
++//! behind is a lost access — the read gives 0, the store drops, and the
++//! streamer learns the page was wanted. Here a lazy view faults, the guard
++//! materializes it ([`materialize_for`]), and the run continues; what the
++//! console's streamer would have learnt is recorded in this ring.
++//!
++//! The ring is consumed by the co-processor's prefetcher (the secondary GPU,
++//! patch 0005's `gpu_pipeline` + patch 0007's `texrepack`): a faulted address
++//! whose content is not in the repack cache yet is read (background thread),
++//! decoded (the BCPack/detile work on the co-processor), and written to the
++//! Z: cache — so the NEXT run serves it straight from the file, and this run's
++//! later touches of the same region find it warm.
++//!
++//! The contract: `push` is called from the fault path and **never blocks**
++//! (a full ring drops the note — the page was served anyway, only the hint is
++//! lost). `drain` runs on the background thread.
++
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Condvar, Mutex, OnceLock};
++
++/// One fault note: the address range the title touched.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct FaultNote {
++    pub at: usize,
++    pub len: usize,
++    /// The fault code (the title's own vs. another thread's), for the stats.
++    pub code: u32,
++}
++
++/// Ring depth. Faults come in bursts while the world streams; the ring holds
++/// a burst and drops past it (a dropped note is a missed prefetch hint only).
++const DEPTH: usize = 8192;
++
++static RING: OnceLock<(Mutex<VecDeque<FaultNote>>, Condvar)> = OnceLock::new();
++
++pub static PUSHED: AtomicU64 = AtomicU64::new(0);
++pub static DROPPED: AtomicU64 = AtomicU64::new(0);
++pub static DRAINED: AtomicU64 = AtomicU64::new(0);
++
++fn ring() -> &'static (Mutex<VecDeque<FaultNote>>, Condvar) {
++    RING.get_or_init(|| (Mutex::new(VecDeque::with_capacity(DEPTH)), Condvar::new()))
++}
++
++/// Record a fault. **Never blocks.** Called from the guard's fault path.
++pub fn push(at: usize, len: usize, code: u32) {
++    let (lock, wake) = ring();
++    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
++    if guard.len() >= DEPTH {
++        drop(guard);
++        DROPPED.fetch_add(1, Ordering::Relaxed);
++        return;
++    }
++    guard.push_back(FaultNote { at, len, code });
++    drop(guard);
++    wake.notify_one();
++    PUSHED.fetch_add(1, Ordering::Relaxed);
++}
++
++/// Take every note. Called by the background prefetcher; a short poll so the
++/// worker notices shutdown.
++pub fn drain() -> Vec<FaultNote> {
++    let (lock, _wake) = ring();
++    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
++    let out: Vec<FaultNote> = guard.drain(..).collect();
++    drop(guard);
++    if !out.is_empty() {
++        DRAINED.fetch_add(out.len() as u64, Ordering::Relaxed);
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_burst_past_the_depth_drops_but_never_blocks() {
++        // DEPTH notes fit; DEPTH+10 push, and the extras are dropped.
++        for i in 0..(DEPTH + 10) {
++            push(i, 4096, 0);
++        }
++        let notes = drain();
++        assert_eq!(notes.len(), DEPTH);
++        assert_eq!(DROPPED.load(Ordering::Relaxed), 10);
++        // A second drain is empty and does not wait.
++        assert!(drain().is_empty());
++    }
++
++    #[test]
++    fn notes_carry_their_range() {
++        push(0x4200_1000, 64 << 10, 0xC0000005);
++        let notes = drain();
++        assert_eq!(notes.len(), 1);
++        assert_eq!(notes[0].at, 0x4200_1000);
++        assert_eq!(notes[0].len, 64 << 10);
++        assert_eq!(notes[0].code, 0xC0000005);
++    }
++}
+diff --git a/crates/darner-hle/src/modules/mod.rs b/crates/darner-hle/src/modules/mod.rs
+index 4e3e53a..7338ac4 100644
+--- a/crates/darner-hle/src/modules/mod.rs
++++ b/crates/darner-hle/src/modules/mod.rs
+@@ -23,6 +23,8 @@ pub mod fidelityfx;
+ pub mod files;
+ pub mod gameinput;
+ #[cfg(windows)]
++pub mod faultring;
++#[cfg(windows)]
+ pub mod icon;
+ pub mod kernel;
+ #[cfg(windows)]
+diff --git a/crates/darner-hle/src/modules/xmem.rs b/crates/darner-hle/src/modules/xmem.rs
+index 215b37d..0936cc7 100644
+--- a/crates/darner-hle/src/modules/xmem.rs
++++ b/crates/darner-hle/src/modules/xmem.rs
+@@ -4494,6 +4494,10 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
+                 let last = if title { 0 } else { 2 };
+                 LAST_FAULT[last].store(at, Ordering::Relaxed);
+                 LAST_FAULT[last + 1].store(code, Ordering::Relaxed);
++                // The fault ring: the console's streamer would have learnt
++                // this page was wanted; our prefetcher learns it here. A full
++                // ring drops the note — the page was served anyway.
++                crate::modules::faultring::push(at, len.max(4096), code as u32);
+             }
+             Touch::Asked => count(Soft::Asked, 1),
+             Touch::TitleCall => count(Soft::TitleCall, 1),

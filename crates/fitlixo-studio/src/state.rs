@@ -710,26 +710,31 @@ impl AppState {
         if self.busy {
             return;
         }
-        self.wizard_build_from_source = false;
+        // The artifact source from the wizard Step 3 selector decides the
+        // path: the local bundled artifact or the remote CI release.
+        let build_from_source = false; // NEVER: the AOT is the build system's, not the launcher's
+        let use_local_artifact = self.runtime_artifact_source
+            == crate::i18n::ArtifactSourceUi::Local;
         self.busy = true;
         self.operation_started_at = Some(Instant::now());
         self.install_cancel.store(false, Ordering::Relaxed);
         self.install_progress = Some(ProvisionProgressUpdate {
             stage_idx: 1,
             stage_total: if self.wizard_include_mfg { 5 } else { 4 },
-            stage_label: "Signed Patched Release".to_string(),
+            stage_label: if use_local_artifact { "Local Bundled Release" } else { "Signed Patched Release" }.to_string(),
             detail: "Initializing runtime workspace...".to_string(),
             ratio: 0.02,
         });
         self.save_f1_settings();
         let mut lock = self.lockfile.clone();
-        let build_from_source = false;
         let include_mfg = self.wizard_include_mfg;
         let cancel = self.install_cancel.clone();
         let tx = self.tx.clone();
-        self.push_log(
-            "[*] Starting integrated runtime + SDK provisioning (Agility, Streamline/DLSS, FSR3)...",
-        );
+        self.push_log(if use_local_artifact {
+            "[*] Starting runtime provisioning from the LOCAL bundled artifact (dist/darner-patched.flx)...".to_string()
+        } else {
+            "[*] Starting integrated runtime + SDK provisioning (Agility, Streamline/DLSS, FSR3)...".to_string()
+        });
 
         std::thread::spawn(move || {
             let tx_log = tx.clone();
@@ -747,6 +752,7 @@ impl AppState {
                 &cancel,
                 &mut log_fn,
                 &mut prog_fn,
+                use_local_artifact,
             );
             let _ = tx.send(BgEvent::DepsProvisioned {
                 res,

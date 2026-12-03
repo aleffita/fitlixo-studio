@@ -39,6 +39,26 @@ pub const EMBEDDED_PATCHES: &[(&str, &str)] = &[
         "0005-fitlixo-dual-gpu-pipeline.patch",
         include_str!("../../../../patches/0005-fitlixo-dual-gpu-pipeline.patch"),
     ),
+    (
+        "0006-fitlixo-config-as-data.patch",
+        include_str!("../../../../patches/0006-fitlixo-config-as-data.patch"),
+    ),
+    (
+        "0007-fitlixo-texture-repack.patch",
+        include_str!("../../../../patches/0007-fitlixo-texture-repack.patch"),
+    ),
+    (
+        "0008-fitlixo-fault-ring.patch",
+        include_str!("../../../../patches/0008-fitlixo-fault-ring.patch"),
+    ),
+    (
+        "0009-fitlixo-indirect-draw-list.patch",
+        include_str!("../../../../patches/0009-fitlixo-indirect-draw-list.patch"),
+    ),
+    (
+        "0010-fitlixo-bvh-tetra-cages.patch",
+        include_str!("../../../../patches/0010-fitlixo-bvh-tetra-cages.patch"),
+    ),
 ];
 
 #[derive(Deserialize)]

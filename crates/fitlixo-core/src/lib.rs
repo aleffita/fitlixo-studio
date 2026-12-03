@@ -17,5 +17,6 @@ pub use domain::profile::{
     DlssMode, FrameGenMode, LaunchProfile, PrecompileMode, RayTracingMode, ScalingMode,
 };
 pub use domain::qr::{encode_livepix_matrix, livepix_handle, livepix_qr_svg, livepix_url};
+pub use domain::runtime_config::{CoprocessorKnobs, FitLixoKnobs, RuntimeConfig, RuntimePaths};
 pub use domain::string_vault::{sid, sv};
 pub use ports::{CommandExecutor, CommandOutput};
