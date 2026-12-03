@@ -47,12 +47,23 @@ jobs:
             "$h  $($_.Name)"
           }
           $sums | Set-Content -Path dist\SHA256SUMS.txt -Encoding ASCII
+      - name: Update & Package WinGet Manifests
+        shell: pwsh
+        run: |
+          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          $exeHash = (Get-FileHash -Path dist\fitlixo-studio.exe -Algorithm SHA256).Hash.ToUpperInvariant()
+          .\packaging\winget\Update-WingetManifests.ps1 -InstallerSha256 $exeHash -Version $ver
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            winget validate --manifest "packaging\winget\manifests\f\fitlixo\FitLixoStudio\$ver"
+          }
+          Compress-Archive -Path "packaging\winget\manifests\f\fitlixo\FitLixoStudio\$ver\*" -DestinationPath dist\fitlixo-studio-winget-manifests.zip -Force
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/fitlixo-studio.exe
             dist/fitlixo-studio-windows-x64.zip
+            dist/fitlixo-studio-winget-manifests.zip
             dist/fitlixo-studio.ps1
             dist/fitlixo-root.cer
             dist/fitlixo-master.json
