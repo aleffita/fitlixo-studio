@@ -28,6 +28,7 @@ pub enum WizardAction {
     CancelOperation,
     RunFastShaders,
     UnlockApp(bool),
+    SetArtifactSource(crate::i18n::ArtifactSourceUi),
 }
 
 fn format_elapsed(secs: u64) -> String {
@@ -793,8 +794,8 @@ fn render_step2_folders<T: 'static>(
 
 fn render_step3_repos<T: 'static>(
     state: &AppState,
-    _cx: &mut Context<T>,
-    _on_action: impl Fn(&mut T, WizardAction, &mut Context<T>) + Copy + 'static,
+    cx: &mut Context<T>,
+    on_action: impl Fn(&mut T, WizardAction, &mut Context<T>) + Copy + 'static,
 ) -> gpui::Div {
     let darner_ok = !matches!(state.darner_repo_probe, Some(Err(_)));
     let darner_probe = match &state.darner_repo_probe {
@@ -871,6 +872,51 @@ fn render_step3_repos<T: 'static>(
                 "Signed Release & String Vault Integrity",
                 "certs/fitlixo-master.json -> certs/keychain.json -> assets/strings_vault.bin",
                 true,
+            ))
+            .child(components::card().child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme::text_primary())
+                            .child("Runtime Artifact Source"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(if state.ui_lang == crate::i18n::UiLang::PtBr {
+                                "De onde o launcher pega o runtime patched: o release remoto do GitHub OU o bundle local da sua build."
+                            } else {
+                                "Where the launcher gets the patched runtime from: the remote GitHub release OR your local build bundle."
+                            }),
+                    )
+                    .child(components::two_col_row(
+                        components::radio_card(
+                            "wiz-artifact-remote",
+                            "Remote Release",
+                            "Download from GitHub Releases (the CI/CD pipeline)",
+                            state.runtime_artifact_source != crate::i18n::ArtifactSourceUi::Local,
+                            cx,
+                            move |this, cx| {
+                                on_action(this, WizardAction::SetArtifactSource(crate::i18n::ArtifactSourceUi::Remote), cx);
+                            },
+                        ),
+                        components::radio_card(
+                            "wiz-artifact-local",
+                            "Local Build Bundle",
+                            "Use the local dist/darner-patched.flx (your local release build)",
+                            state.runtime_artifact_source == crate::i18n::ArtifactSourceUi::Local,
+                            cx,
+                            move |this, cx| {
+                                on_action(this, WizardAction::SetArtifactSource(crate::i18n::ArtifactSourceUi::Local), cx);
+                            },
+                        ),
+                    )),
             )),
     )
 }

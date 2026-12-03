@@ -4,6 +4,18 @@ use gpui::{
 
 use crate::theme;
 
+/// The UI-facing runtime artifact source selector (the wizard Step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArtifactSourceUi {
+    /// Prefer the local bundled artifact if it exists, else the remote.
+    #[default]
+    Auto,
+    /// ALWAYS the local `dist/darner-patched.flx` (the local testing).
+    Local,
+    /// ALWAYS the GitHub release (the CI/CD pipeline output).
+    Remote,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiLang {
     #[default]

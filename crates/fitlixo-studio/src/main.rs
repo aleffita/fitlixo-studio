@@ -120,6 +120,9 @@ impl FitLixoStudioApp {
             WizardAction::SetSourceBuild(v) => {
                 self.state.wizard_build_from_source = v;
             }
+            WizardAction::SetArtifactSource(src) => {
+                self.state.runtime_artifact_source = src;
+            }
             WizardAction::ToggleMfgUnlocker => {
                 self.state.wizard_include_mfg = !self.state.wizard_include_mfg;
             }
