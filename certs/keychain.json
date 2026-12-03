@@ -10,6 +10,15 @@
       "nonce_hex": "9d1ad04b4d0752bf7c9dba60",
       "wrapped_kek_hex": "5f6799cf6b79b151a326e63e3b85ed94bb458be8a12f920840748d6454f90b412e62b9ef1897cea6a917ddebc3b3075b",
       "link_sha256": "9a48ee90df54e777a131a874852f6d4f33a3ea8b0e3495956277dc1479c016c5"
+    },
+    {
+      "epoch": 2,
+      "release_tag": "local-20261203-131606",
+      "created_utc": "2026-12-03T16:16:06.247378600+00:00",
+      "prev_link_sha256": "9a48ee90df54e777a131a874852f6d4f33a3ea8b0e3495956277dc1479c016c5",
+      "nonce_hex": "c4adc2be980787f9f8eec19f",
+      "wrapped_kek_hex": "95b91666b4c1a0bf2c06ee93d40bd0c6095ee15c69f51aa95be5de6710298c8a32447168072e61257880c36d9a093338",
+      "link_sha256": "9072b009d9506c32b7510c93decb39d8d71fd4e51df49b479dc9cd6f01b76c0f"
     }
   ]
 }
