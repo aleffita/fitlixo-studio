@@ -194,5 +194,5 @@ fn contract_target_res_720_1080_and_embedded_blobs() {
     assert_eq!(&darner_zip[..2], b"PK");
     let xmem_zip = decrypt_blob(XMEM_SOURCE_BLOB).expect("XMem blob decrypts");
     assert_eq!(&xmem_zip[..2], b"PK");
-    assert_eq!(EMBEDDED_PATCHES.len(), 3);
+    assert_eq!(EMBEDDED_PATCHES.len(), 5);
 }

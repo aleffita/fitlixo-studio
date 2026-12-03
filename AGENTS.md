@@ -7,32 +7,31 @@ The fitlixo-studio runtime launcher + configuration studio: the retro-compilatio
 ## The Vendor Pipeline (the learned discipline)
 
 The Darner source is vendored at `D:\repos\external\Darner` (a clean clone).
-The clean-room patches (`patches/0001..0005+`) MUST be applied to it before
-any local release build. The pipeline:
+The clean-room patches (`patches/0001..0005+`) are EMBEDDED in the binary
+via `encrypted_blob.rs::EMBEDDED_PATCHES` (the `include_str!` at compile
+time). The provisioner (`provision_source_and_patches`) ALREADY handles
+the full pipeline: decrypt the source blob, apply the patch stack, build
+via Cargo, copy the binary to `bin_dir/darner.exe`. The user NEVER moves
+exes manually.
 
-1. The Darner clone at `D:\repos\external\Darner` (the clean `main` branch).
-2. Apply the patches IN ORDER: `git apply patches/0001*.patch 0002*.patch ...`
-   — when a patch fails to apply (the upstream moved), rebase the patch
-   content manually into the source (the Edit tool, never a script).
-3. `cargo build --release -p darner` in the Darner tree → the patched
-   `darner.exe` at `target/release/darner.exe`.
-4. Copy the patched `darner.exe` into the fitlixo-studio's expected
-   runtime path (the `darner_dir` from the lockfile, default
-   `<cache_root>/bin/darner.exe`).
-5. THEN `cargo build --release --workspace` in fitlixo-studio → the
-   release exe.
+**When new patches are added:**
+1. Write the patch file in `patches/`.
+2. Add the `include_str!` entry to `EMBEDDED_PATCHES` in `encrypted_blob.rs`.
+3. `cargo build --release --workspace` — the patches are now embedded.
+4. The wizard Step 5 runs `provision_source_and_patches` which decrypts,
+   applies, builds, and copies — the user never touches a file.
 
-**The release exe does NOT automatically apply the patches** — the CI
-pipeline (`.github/workflows/release.yml`) does it for the official
-releases, but for LOCAL testing the patches must be applied and the
-Darner built manually. This is the learned lesson from the first test
-round: the exe ran the UNPATCHED Darner because the patches were
-written but never applied to the local clone.
+**When a patch fails to apply (the upstream moved):**
+- Rebase the patch content manually into the source using the Edit tool
+  (NEVER a script, NEVER a pipeline).
+- Update the patch file to match the new context lines.
 
-**The fix for the pipeline**: the CI release workflow applies the
-patches, builds the patched Darner, encrypts it (the AES+RSA scheme),
-and packages it as the release artifact. For local testing: apply the
-patches, build, copy, then build fitlixo.
+**The local testing pipeline:**
+- `cargo build --release --workspace` in fitlixo-studio → the release exe.
+- The wizard Step 5 runs the provisioner which handles the Darner build
+  from the embedded source + patches. The user clicks and it works.
+- No manual exe moves. No manual patch applies. The pipeline IS the
+  tooling.
 
 ## Git Discipline (HARD RULES)
 

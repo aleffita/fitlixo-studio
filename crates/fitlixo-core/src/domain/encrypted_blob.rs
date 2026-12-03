@@ -31,6 +31,14 @@ pub const EMBEDDED_PATCHES: &[(&str, &str)] = &[
         "0003-fitlixo-structured-ipc-hook.patch",
         include_str!("../../../../patches/0003-fitlixo-structured-ipc-hook.patch"),
     ),
+    (
+        "0004-fitlixo-retro-norma-precompile.patch",
+        include_str!("../../../../patches/0004-fitlixo-retro-norma-precompile.patch"),
+    ),
+    (
+        "0005-fitlixo-dual-gpu-pipeline.patch",
+        include_str!("../../../../patches/0005-fitlixo-dual-gpu-pipeline.patch"),
+    ),
 ];
 
 #[derive(Deserialize)]
