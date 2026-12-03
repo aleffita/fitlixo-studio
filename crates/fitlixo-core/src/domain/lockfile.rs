@@ -1,0 +1,303 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::domain::profile::LaunchProfile;
+
+pub const LOCKFILE_SCHEMA_VERSION: u32 = 2;
+pub const DEFAULT_DARNER_REPO: &str = "https://github.com/tyr0nsur/Darner";
+pub const DEFAULT_XMEM_REPO: &str = "https://github.com/lobomfz/VIctory-xmem";
+
+#[derive(Debug, Error)]
+pub enum LockfileError {
+    #[error("IO error accessing lockfile: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeBackend {
+    #[default]
+    Darner,
+    XMem,
+    SourceLayer,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DarnerConfig {
+    pub repo_url: String,
+    pub darner_dir: PathBuf,
+    pub darner_exe_path: Option<PathBuf>,
+    pub darner_home: Option<PathBuf>,
+    pub release_tag: String,
+    pub prompts_mode: String,
+    pub pipeline_workers: Option<u32>,
+    pub texture_room_percent: Option<u8>,
+    pub use_prebuilt_release: bool,
+}
+
+impl Default for DarnerConfig {
+    fn default() -> Self {
+        let base_projects = directories::BaseDirs::new()
+            .map(|b| b.home_dir().join("projects"))
+            .unwrap_or_else(|| PathBuf::from("projects"));
+        Self {
+            repo_url: DEFAULT_DARNER_REPO.to_string(),
+            darner_dir: base_projects.join("darner"),
+            darner_exe_path: None,
+            darner_home: None,
+            release_tag: "pending".to_string(),
+            prompts_mode: "auto".to_string(),
+            pipeline_workers: None,
+            texture_room_percent: None,
+            use_prebuilt_release: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct XMemConfig {
+    pub repo_url: String,
+    pub xmem_dir: PathBuf,
+    pub keep_free_mb: u32,
+    pub preset: String,
+}
+
+impl Default for XMemConfig {
+    fn default() -> Self {
+        let base_projects = directories::BaseDirs::new()
+            .map(|b| b.home_dir().join("projects"))
+            .unwrap_or_else(|| PathBuf::from("projects"));
+        Self {
+            repo_url: DEFAULT_XMEM_REPO.to_string(),
+            xmem_dir: base_projects.join("victory-xmem"),
+            keep_free_mb: 8192,
+            preset: "high".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceLayerConfig {
+    pub repo_url: String,
+    pub mirror_urls: Vec<String>,
+    pub source_dir: PathBuf,
+    pub build_script_rel: String,
+    pub play_script_rel: String,
+    pub runtime_exe_rel: String,
+    pub build_jobs: u32,
+}
+
+impl Default for SourceLayerConfig {
+    fn default() -> Self {
+        let base_projects = directories::BaseDirs::new()
+            .map(|b| b.home_dir().join("projects"))
+            .unwrap_or_else(|| PathBuf::from("projects"));
+        let default_jobs = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(4).clamp(2, 16) as u32)
+            .unwrap_or(8);
+        Self {
+            repo_url: String::new(),
+            mirror_urls: Vec::new(),
+            source_dir: base_projects.join("runtime-source"),
+            build_script_rel: "scripts/build-nvidia.ps1".to_string(),
+            play_script_rel: "scripts/play-nvidia.ps1".to_string(),
+            runtime_exe_rel: "target/diag/runtime.exe".to_string(),
+            build_jobs: default_jobs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShaderAccelConfig {
+    pub smart_boot_lock: bool,
+    pub vault_cache_enabled: bool,
+    pub direct_dxil_cli: Option<PathBuf>,
+    pub lazy_pso_mode: bool,
+}
+
+impl Default for ShaderAccelConfig {
+    fn default() -> Self {
+        Self {
+            smart_boot_lock: true,
+            vault_cache_enabled: true,
+            direct_dxil_cli: None,
+            lazy_pso_mode: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustState {
+    pub master_cert_sha256: String,
+    pub rollout_epoch: u32,
+    pub root_installed: bool,
+}
+
+impl Default for TrustState {
+    fn default() -> Self {
+        Self {
+            master_cert_sha256: String::new(),
+            rollout_epoch: 1,
+            root_installed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FitLixoLockfile {
+    pub schema_version: u32,
+    pub studio_version: String,
+    pub active_runtime: RuntimeBackend,
+    pub package_dir: Option<PathBuf>,
+    pub package_exe_name: String,
+    pub data_dir: PathBuf,
+    pub active_profile: String,
+    pub profiles: BTreeMap<String, LaunchProfile>,
+    pub darner: DarnerConfig,
+    pub xmem: XMemConfig,
+    pub source_layer: SourceLayerConfig,
+    pub shader_accel: ShaderAccelConfig,
+    pub trust: TrustState,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl FitLixoLockfile {
+    pub fn default_home_dir() -> PathBuf {
+        if let Ok(override_home) = std::env::var("FITLIXO_HOME")
+            && !override_home.trim().is_empty()
+        {
+            return PathBuf::from(override_home);
+        }
+        if let Some(base) = directories::BaseDirs::new() {
+            return base.home_dir().join(".fitlixo");
+        }
+        PathBuf::from(".fitlixo")
+    }
+
+    pub fn default_path() -> PathBuf {
+        Self::default_home_dir().join("fitlixo.lock.json")
+    }
+
+    pub fn new_default() -> Self {
+        let base_projects = directories::BaseDirs::new()
+            .map(|b| b.home_dir().join("projects"))
+            .unwrap_or_else(|| PathBuf::from("projects"));
+
+        Self {
+            schema_version: LOCKFILE_SCHEMA_VERSION,
+            studio_version: env!("CARGO_PKG_VERSION").to_string(),
+            active_runtime: RuntimeBackend::Darner,
+            package_dir: None,
+            package_exe_name: String::new(),
+            data_dir: base_projects.join("fitlixo-data"),
+            active_profile: "series_x_recommended".to_string(),
+            profiles: LaunchProfile::default_presets(),
+            darner: DarnerConfig::default(),
+            xmem: XMemConfig::default(),
+            source_layer: SourceLayerConfig::default(),
+            shader_accel: ShaderAccelConfig::default(),
+            trust: TrustState::default(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Self, LockfileError> {
+        let raw = std::fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn load_or_default(path: &Path) -> Self {
+        Self::load(path).unwrap_or_else(|_| Self::new_default())
+    }
+
+    pub fn save(&mut self, path: &Path) -> Result<(), LockfileError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        self.updated_at = Utc::now();
+        let json = serde_json::to_string_pretty(self)?;
+        let tmp_path = path.with_extension("json.tmp");
+        std::fs::write(&tmp_path, json)?;
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    pub fn active_profile_cfg(&self) -> LaunchProfile {
+        self.profiles
+            .get(&self.active_profile)
+            .cloned()
+            .unwrap_or_else(LaunchProfile::series_x_recommended)
+    }
+
+    pub fn import_legacy_ini(&mut self, ini_path: &Path) -> Result<bool, LockfileError> {
+        if !ini_path.exists() {
+            return Ok(false);
+        }
+        let content = std::fs::read_to_string(ini_path)?;
+        let mut changed = false;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let val = v.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                match k.trim() {
+                    "game_dir" | "package_dir" => {
+                        self.package_dir = Some(PathBuf::from(val));
+                        changed = true;
+                    }
+                    "source_dir" => {
+                        self.source_layer.source_dir = PathBuf::from(val);
+                        changed = true;
+                    }
+                    "data_dir" => {
+                        self.data_dir = PathBuf::from(val);
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lockfile_roundtrip_and_ini_import() {
+        let dir = std::env::temp_dir().join(format!("fitlixo-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("fitlixo.lock.json");
+
+        let mut lock = FitLixoLockfile::new_default();
+        lock.package_dir = Some(PathBuf::from(r"D:\Packages\TitleA"));
+        lock.package_exe_name = "title.exe".to_string();
+        lock.save(&lock_path).unwrap();
+
+        let loaded = FitLixoLockfile::load(&lock_path).unwrap();
+        assert_eq!(loaded.schema_version, LOCKFILE_SCHEMA_VERSION);
+        assert_eq!(loaded.package_dir, Some(PathBuf::from(r"D:\Packages\TitleA")));
+        assert_eq!(loaded.active_runtime, RuntimeBackend::Darner);
+
+        let ini_path = dir.join("legacy.ini");
+        std::fs::write(&ini_path, "package_dir=C:\\Games\\Pkg\ndata_dir=C:\\Data\n").unwrap();
+        let mut imported = FitLixoLockfile::new_default();
+        assert!(imported.import_legacy_ini(&ini_path).unwrap());
+        assert_eq!(imported.package_dir, Some(PathBuf::from(r"C:\Games\Pkg")));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
