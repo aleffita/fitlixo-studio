@@ -58,9 +58,9 @@ pub fn run_rig_doctor(exec: &dyn CommandExecutor) -> RigDoctorReport {
 }
 
 pub fn detect_running_runtimes(exec: &dyn CommandExecutor) -> Vec<String> {
-    let mut found = Vec::new();
     #[cfg(target_os = "windows")]
     {
+        let mut found = Vec::new();
         if let Ok(out) = exec.run("tasklist", &["/FO", "CSV", "/NH"], None) {
             let text = out.stdout.to_ascii_lowercase();
             for target in ["darner.exe", "runtime.exe"] {
@@ -69,26 +69,32 @@ pub fn detect_running_runtimes(exec: &dyn CommandExecutor) -> Vec<String> {
                 }
             }
         }
+        found
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = exec;
-    found
+    {
+        let _ = exec;
+        Vec::new()
+    }
 }
 
 pub fn kill_running_runtimes(exec: &dyn CommandExecutor) -> Result<usize, String> {
-    let mut killed = 0usize;
     #[cfg(target_os = "windows")]
     {
+        let mut killed = 0usize;
         for target in ["darner.exe", "runtime.exe"] {
             let out = exec.run("taskkill", &["/F", "/IM", target], None)?;
             if out.success {
                 killed += 1;
             }
         }
+        Ok(killed)
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = exec;
-    Ok(killed)
+    {
+        let _ = exec;
+        Ok(0)
+    }
 }
 
 fn detect_windows_build(exec: &dyn CommandExecutor) -> u32 {

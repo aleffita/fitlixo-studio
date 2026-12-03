@@ -154,6 +154,49 @@ pub fn retro_sun_canvas(width_px: f32, height_px: f32) -> AnyElement {
                     }
                 }
             }
+
+            // Dark violet retro skyline silhouette along the horizon
+            let horizon_y = bounds.origin.y + bounds.size.height * 0.88;
+            let skyline_bars: [(f32, f32, f32); 9] = [
+                (0.05, 0.09, 0.16),
+                (0.15, 0.08, 0.24),
+                (0.24, 0.10, 0.14),
+                (0.35, 0.09, 0.28),
+                (0.45, 0.11, 0.20),
+                (0.57, 0.08, 0.30),
+                (0.66, 0.10, 0.18),
+                (0.77, 0.09, 0.23),
+                (0.87, 0.08, 0.15),
+            ];
+            let silhouette_color = theme::bg_card();
+            for (x_frac, w_frac, h_frac) in skyline_bars {
+                let bx = bounds.origin.x + bounds.size.width * x_frac;
+                let bw = bounds.size.width * w_frac;
+                let bh = bounds.size.height * h_frac;
+                let mut sb = PathBuilder::fill();
+                sb.move_to(point(bx, horizon_y - bh));
+                sb.line_to(point(bx + bw, horizon_y - bh));
+                sb.line_to(point(bx + bw, horizon_y));
+                sb.line_to(point(bx, horizon_y));
+                sb.close();
+                if let Ok(p) = sb.build() {
+                    window.paint_path(p, silhouette_color);
+                }
+            }
+
+            // Neon cyan horizon line
+            let mut hb = PathBuilder::fill();
+            hb.move_to(point(bounds.origin.x, horizon_y));
+            hb.line_to(point(bounds.origin.x + bounds.size.width, horizon_y));
+            hb.line_to(point(
+                bounds.origin.x + bounds.size.width,
+                horizon_y + px(2.0),
+            ));
+            hb.line_to(point(bounds.origin.x, horizon_y + px(2.0)));
+            hb.close();
+            if let Ok(p) = hb.build() {
+                window.paint_path(p, theme::accent_cyan());
+            }
         },
     )
     .w(px(width_px))
@@ -217,7 +260,14 @@ pub fn livepix_qr_card(size_px: f32) -> Div {
         .child(qr_canvas)
         .child(
             div()
+                .px_2p5()
+                .py_0p5()
+                .rounded_full()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(theme::border_cyan())
                 .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
                 .text_color(theme::accent_cyan())
                 .child(format!("LivePix {LIVEPIX_HANDLE}")),
         )

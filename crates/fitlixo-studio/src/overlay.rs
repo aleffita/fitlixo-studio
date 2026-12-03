@@ -140,6 +140,10 @@ pub fn open_overlay_window(cx: &mut App) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             kind: WindowKind::PopUp,
             window_background: WindowBackgroundAppearance::Transparent,
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("FitLixo Studio — Companion HUD".into()),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         |_, cx| cx.new(CompanionOverlay::new),
