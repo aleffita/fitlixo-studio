@@ -8,25 +8,21 @@ The fitlixo-studio runtime launcher + configuration studio: the retro-compilatio
 
 The launcher NEVER compiles the Darner exe. The BUILD SYSTEM produces
 the patched Darner exe deterministically — locally OR in CI. The
-launcher at runtime uses ONE of two sources, NEVER a fuzzy mix:
+launcher at runtime uses ONE of two sources, gated by the
+`build-marker.json`:
 
-1. **The CI release artifact** (`darner-patched.flx` from the GitHub
-   Releases): the CI pipeline builds the patched Darner, seals it
-   with AES-256-GCM + RSA, and publishes it. The launcher downloads
-   and decrypts it via `darner_service.rs`.
+- **The dev-privileged local build** (`scripts/build-local-release.ps1`):
+  writes `dist/build-marker.json`. The wizard Step 3 SHOWS the Local/
+  Remote selector. The provisioner uses the local `dist/darner-patched.flx`
+  with the `.local` cert variants when the user selects Local.
 
-2. **The BUNDLED artifact** (`dist/darner-patched.flx` from the local
-   build): the local build script (`scripts/build-local-release.ps1`)
-   mirrors the CI pipeline EXACTLY — extracts the source blob, applies
-   the patches, builds the patched Darner via Cargo, seals it, wraps
-   it with the keychain. The launcher uses the bundled artifact
-   directly (no download needed).
+- **The CI/CD pipeline build** (no marker): the selector DOES NOT
+  appear. The Remote release is the only option — the launcher
+  downloads from GitHub Releases.
 
 **The build system produces BOTH the launcher exe AND the patched
-Darner artifact.** They ship together. The launcher at runtime picks
-whichever is available: the downloaded release artifact OR the bundled
-one. There is no "compile at runtime" path — the compilation is AOT
-(at the build system stage), never JIT (at the launcher runtime).
+Darner artifact.** They ship together. The compilation is AOT (the
+build system stage), never JIT (the launcher runtime).
 
 **The build script** (`scripts/build-local-release.ps1`): mirrors the
 CI release pipeline deterministically — the same steps, the same CLI
