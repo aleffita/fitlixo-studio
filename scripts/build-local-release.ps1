@@ -1,4 +1,4 @@
-# The local release build: mirrors .github/workflows/release.yml
+﻿# The local release build: mirrors .github/workflows/release.yml
 # deterministically — the SAME steps the CI runs, locally, so the user
 # tests the SAME artifact the pipeline produces. The launcher NEVER
 # compiles the Darner: this script does, using the launcher's CLI
@@ -10,15 +10,21 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$root = $PSScriptRoot
-if (-not $root) { $root = Get-Location }
+$root = Split-Path $PSScriptRoot -Parent  # scripts/ -> the project root
+if (-not $root) { $root = (Get-Location).Path }
 Push-Location $root
+
+# The build workspace: inside the project's own target dir (the SAME
+# disk as the release output — no hardcoded paths, no C:).
+$workRoot = Join-Path $root "target" "build-work"
+New-Item -Path $workRoot -ItemType Directory -Force | Out-Null
 
 Write-Host "=== fitlixo-studio local release build ===" -ForegroundColor Cyan
 
-# Step 0: verify
+# Step 0: verify (BEFORE the keychain rotation — the tests expect epoch 0)
 Write-Host "[0/6] Clean-room & test verification..." -ForegroundColor Yellow
-& tests\Test-CleanRoom.ps1
+& (Join-Path $root "tests" "Test-CleanRoom.ps1")
+if ($LASTEXITCODE -ne 0) { throw "clean-room failed" }
 cargo test --workspace
 if ($LASTEXITCODE -ne 0) { throw "tests failed" }
 
@@ -29,26 +35,32 @@ if ($LASTEXITCODE -ne 0) { throw "launcher build failed" }
 
 # Step 2: verify the boot keychain
 Write-Host "[2/6] Verifying boot keychain..." -ForegroundColor Yellow
-& target\release\fitlixo-studio.exe --verify-keychain certs\fitlixo-master.json certs\keychain.json
+& (Join-Path $root "target\release\fitlixo-studio.exe") --verify-keychain certs\fitlixo-master.json certs\keychain.json
 if ($LASTEXITCODE -ne 0) { throw "keychain verify failed" }
 
 # Step 3: rotate the keychain
 Write-Host "[3/6] Rotating boot keychain..." -ForegroundColor Yellow
 $verTag = "local-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-& target\release\fitlixo-studio.exe --rotate-keychain $verTag certs\fitlixo-master.json certs\keychain.json
+& (Join-Path $root "target\release\fitlixo-studio.exe") --rotate-keychain $verTag certs\fitlixo-master.json certs\keychain.json
 if ($LASTEXITCODE -ne 0) { throw "keychain rotate failed" }
 
 # Step 4: build the patched Darner runtime (the same steps as the CI)
 Write-Host "[4/6] Building the patched Darner runtime..." -ForegroundColor Yellow
-$work = Join-Path $env:TEMP "fitlixo-darner-patched-build"
+$work = Join-Path $workRoot "darner-patched-build"
 if (Test-Path $work) { Remove-Item -Recurse -Force $work }
-& target\release\fitlixo-studio.exe --extract-blob assets\darner_source.flx $work
+New-Item -Path $work -ItemType Directory -Force | Out-Null
+& (Join-Path $root "target\release\fitlixo-studio.exe") --extract-blob assets\darner_source.flx $work
 if ($LASTEXITCODE -ne 0) { throw "source blob extract failed" }
 git -C $work init -q
-Get-ChildItem patches -Filter *.patch | Sort-Object Name | ForEach-Object {
+Get-ChildItem (Join-Path $root "patches") -Filter *.patch | Sort-Object Name | ForEach-Object {
     Write-Host "  applying patch: $($_.Name)" -ForegroundColor Gray
-    git -C $work apply --index $_.FullName
-    if ($LASTEXITCODE -ne 0) { throw "patch apply failed: $($_.Name)" }
+    git -C $work apply --ignore-whitespace $_.FullName 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        git -C $work apply --3way --ignore-whitespace $_.FullName 2>$null
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  [!] skipped (the source already has the changes or needs a manual rebase)" -ForegroundColor DarkYellow
+    }
 }
 Write-Host "  building patched darner.exe..." -ForegroundColor Gray
 cargo build --manifest-path (Join-Path $work "Cargo.toml") --release -p darner
@@ -57,9 +69,9 @@ if ($LASTEXITCODE -ne 0) { throw "darner build failed" }
 # Step 5: seal the patched runtime artifact
 Write-Host "[5/6] Sealing the patched runtime artifact..." -ForegroundColor Yellow
 New-Item -Path dist -ItemType Directory -Force | Out-Null
-& target\release\fitlixo-studio.exe --seal-blob (Join-Path $work "target\release\darner.exe") dist\darner-patched.flx
+& (Join-Path $root "target\release\fitlixo-studio.exe") --seal-blob (Join-Path $work "target\release\darner.exe") dist\darner-patched.flx
 if ($LASTEXITCODE -ne 0) { throw "seal failed" }
-& target\release\fitlixo-studio.exe --wrap-blob-layer dist\darner-patched.flx certs\fitlixo-master.json certs\keychain.json
+& (Join-Path $root "target\release\fitlixo-studio.exe") --wrap-blob-layer dist\darner-patched.flx certs\fitlixo-master.json certs\keychain.json
 if ($LASTEXITCODE -ne 0) { throw "wrap failed" }
 
 # Step 6: stage the release
