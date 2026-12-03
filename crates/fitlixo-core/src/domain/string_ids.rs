@@ -53,4 +53,6 @@ pub mod sid {
     pub const CFG_PRESET_HIGH: usize = 50;
     pub const CFG_PRESET_VHIGH: usize = 51;
     pub const CFG_PRESET_MAX: usize = 52;
+    pub const DLSS_LABEL_PERF: usize = 53;
+    pub const DLSS_LABEL_ULTRA: usize = 54;
 }

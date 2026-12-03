@@ -57,6 +57,21 @@ pub fn fetch_latest_darner_release() -> Result<DarnerReleaseInfo, String> {
 }
 
 pub fn download_darner_exe(dest_dir: &Path) -> Result<(PathBuf, String), String> {
+    download_darner_exe_with_progress(
+        dest_dir,
+        &std::sync::atomic::AtomicBool::new(false),
+        |_, _| {},
+    )
+}
+
+pub fn download_darner_exe_with_progress(
+    dest_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_bytes: impl FnMut(u64, Option<u64>),
+) -> Result<(PathBuf, String), String> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
     let release = fetch_latest_darner_release()?;
     let asset = release
         .assets
@@ -72,9 +87,35 @@ pub fn download_darner_exe(dest_dir: &Path) -> Result<(PathBuf, String), String>
         .set("User-Agent", "fitlixo-studio/0.1.0")
         .call()
         .map_err(|e| format!("Failed to download darner.exe: {e}"))?;
+    let total_bytes = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .or(Some(asset.size));
     let mut reader = resp.into_reader();
     let mut file = std::fs::File::create(&tmp_exe).map_err(|e| e.to_string())?;
-    std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    let mut last_reported = 0u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_exe);
+            return Err("Cancelled by user.".to_string());
+        }
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        downloaded += n as u64;
+        if downloaded - last_reported >= 256 * 1024 {
+            on_bytes(downloaded, total_bytes);
+            last_reported = downloaded;
+        }
+    }
+    on_bytes(downloaded, total_bytes);
+    file.flush().map_err(|e| e.to_string())?;
     drop(file);
 
     std::fs::rename(&tmp_exe, &dest_exe).map_err(|e| e.to_string())?;

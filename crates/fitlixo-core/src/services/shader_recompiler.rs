@@ -237,7 +237,19 @@ pub fn run_darner_headless_preload(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(home) = darner_home {
-        cmd.env("DARNER_HOME", home);
+        let tmp_dir = home.parent().unwrap_or(home).join("tmp");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        cmd.env("DARNER_HOME", home)
+            .env(
+                "DARNER_STREAMLINE_DIR",
+                home.join("nvidia-sdk")
+                    .join("Streamline")
+                    .join("bin")
+                    .join("x64"),
+            )
+            .env("DARNER_FIDELITYFX_DIR", home.join("fidelityfx"))
+            .env("TMP", &tmp_dir)
+            .env("TEMP", &tmp_dir);
     }
 
     let mut child = cmd
@@ -247,19 +259,48 @@ pub fn run_darner_headless_preload(
         .stdout
         .take()
         .ok_or_else(|| "Failed capturing Darner preload stdout".to_string())?;
-    let reader = BufReader::new(stdout);
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed capturing Darner preload stderr".to_string())?;
 
-    for line in reader.lines().map_while(Result::ok) {
-        on_log(format!("[darner] {line}"));
-        if let Some((phase, done, total)) = parse_darner_preload_line(&line) {
-            on_progress(ShaderProgressUpdate {
-                phase,
-                done,
-                total: total.max(1),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                vault_entries: 0,
-                dxbc_containers_found: 0,
-            });
+    let (tx_line, rx_line) = std::sync::mpsc::channel::<(bool, String)>();
+    let tx_err = tx_line.clone();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx_line.send((false, line)).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx_err.send((true, line)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut tail_err = Vec::new();
+    for (is_err, line) in rx_line {
+        if is_err {
+            on_log(format!("[darner err] {line}"));
+            if tail_err.len() > 16 {
+                tail_err.remove(0);
+            }
+            tail_err.push(line);
+        } else {
+            on_log(format!("[darner] {line}"));
+            if let Some((phase, done, total)) = parse_darner_preload_line(&line) {
+                on_progress(ShaderProgressUpdate {
+                    phase,
+                    done,
+                    total: total.max(1),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    vault_entries: 0,
+                    dxbc_containers_found: 0,
+                });
+            }
         }
     }
 
@@ -267,9 +308,15 @@ pub fn run_darner_headless_preload(
         .wait()
         .map_err(|e| format!("Failed waiting for Darner preload: {e}"))?;
     if !status.success() {
+        let detail = if tail_err.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", tail_err.join(" | "))
+        };
         return Err(format!(
-            "Darner headless preload exited with code {}",
-            status.code().unwrap_or(-1)
+            "Darner headless preload exited with code {}{}",
+            status.code().unwrap_or(-1),
+            detail
         ));
     }
     Ok(())

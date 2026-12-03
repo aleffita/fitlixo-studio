@@ -14,6 +14,7 @@ use crate::theme;
 #[derive(Debug, Clone)]
 pub enum ConfigAction {
     SwitchSubTab(ConfigSubTab),
+    SetPicturePage(u8),
     ApplyPreset(F1Preset),
     SetF1(&'static str, String),
     ResetF1,
@@ -157,116 +158,182 @@ pub fn render_config<T: 'static>(
     let dlss_opts = vec![
         ("Quality".to_string(), sv(sid::DLSS_QUALITY).to_string()),
         ("Balanced".to_string(), sv(sid::DLSS_BALANCED).to_string()),
-        ("Mode 1".to_string(), sv(sid::DLSS_PERF).to_string()),
-        ("Mode 2".to_string(), sv(sid::DLSS_ULTRA_PERF).to_string()),
+        (
+            sv(sid::DLSS_LABEL_PERF).to_string(),
+            sv(sid::DLSS_PERF).to_string(),
+        ),
+        (
+            sv(sid::DLSS_LABEL_ULTRA).to_string(),
+            sv(sid::DLSS_ULTRA_PERF).to_string(),
+        ),
         ("Native AA".to_string(), sv(sid::DLSS_DLAA).to_string()),
         ("Off".to_string(), sv(sid::DLSS_OFF).to_string()),
     ];
 
+    let picture_page = state.config_picture_page.clamp(0, 1);
+    let picture_page_opts = vec![
+        ("Quality & Resolution".to_string(), 0u8),
+        ("Upscaling & Ray Tracing".to_string(), 1u8),
+    ];
+
     let body = match sub {
-        ConfigSubTab::Picture => div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
+        ConfigSubTab::Picture => {
+            let page_body = if picture_page == 0 {
                 div()
-                    .p_2p5()
-                    .rounded_lg()
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::border_subtle())
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
+                    .flex_col()
+                    .gap_2()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::text_primary())
-                            .child("Graphics Quality Tier"),
+                            .p_2p5()
+                            .rounded_lg()
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child("Graphics Quality Tier"),
+                            )
+                            .child(components::segmented_selector(
+                                "cfg-preset",
+                                &preset_opts,
+                                &cur_preset,
+                                cx,
+                                move |this, val, _| {
+                                    on_action(
+                                        this,
+                                        ConfigAction::ApplyPreset(F1Preset::from_str_loose(&val)),
+                                    );
+                                },
+                            )),
                     )
-                    .child(components::segmented_selector(
-                        "cfg-preset",
-                        &preset_opts,
-                        &cur_preset,
+                    .child(segmented_setting(
+                        state,
+                        "DARNER_MENU_CONSOLE",
+                        sv(sid::CFG_CONSOLE_TARGET),
+                        console_opts,
                         cx,
-                        move |this, val, _| {
-                            on_action(this, ConfigAction::ApplyPreset(F1Preset::from_str_loose(&val)));
-                        },
-                    )),
-            )
-            .child(segmented_setting(
-                state,
-                "DARNER_MENU_CONSOLE",
-                sv(sid::CFG_CONSOLE_TARGET),
-                console_opts,
-                cx,
-                on_action,
-            ))
-            .child(segmented_setting(
-                state,
-                "DARNER_MENU_RES",
-                sv(sid::CFG_RES_PRIMARY),
-                opts_plain(&[("1440p", "1440"), ("1080p→1440p", "1080to1440"), ("4K", "4k")]),
-                cx,
-                on_action,
-            ))
-            .child(segmented_setting(
-                state,
-                "DARNER_MENU_S_RES",
-                sv(sid::CFG_RES_COMPACT),
-                opts_plain(&[("720p", "720"), ("626p", "626"), ("540p", "540"), ("360p", "360")]),
-                cx,
-                on_action,
-            ))
-            .child(segmented_setting(
-                state,
-                "DARNER_MENU_DLSS",
-                sv(sid::CFG_UPSCALER_MODE),
-                dlss_opts,
-                cx,
-                on_action,
-            ))
-            .child(segmented_setting(
-                state,
-                "DARNER_DLSS_PRESET",
-                "Upscaler Model Revision",
-                opts_plain(&[
-                    ("Default", "default"),
-                    ("Auto", "auto"),
-                    ("K", "k"),
-                    ("J", "j"),
-                    ("M", "m"),
-                    ("L", "l"),
-                ]),
-                cx,
-                on_action,
-            ))
-            .child(switch_setting(
-                state,
-                "DARNER_HW_RT",
-                "Hardware Ray Tracing",
-                "Enable hardware acceleration structures where supported",
-                cx,
-                on_action,
-            ))
-            .child(switch_setting(
-                state,
-                "DARNER_BVH_BUILDER",
-                "GPU BVH Builder",
-                "Build ray-tracing geometry structures asynchronously on GPU",
-                cx,
-                on_action,
-            ))
-            .child(segmented_setting(
-                state,
-                "DARNER_MENU_FPS",
-                "Frame Rate Cap",
-                opts_plain(&[("Uncapped", "none"), ("120", "120"), ("60", "60"), ("30", "30")]),
-                cx,
-                on_action,
-            )),
+                        on_action,
+                    ))
+                    .child(segmented_setting(
+                        state,
+                        "DARNER_MENU_RES",
+                        sv(sid::CFG_RES_PRIMARY),
+                        opts_plain(&[
+                            ("1440p", "1440"),
+                            ("1080p→1440p", "1080to1440"),
+                            ("4K", "4k"),
+                        ]),
+                        cx,
+                        on_action,
+                    ))
+                    .child(segmented_setting(
+                        state,
+                        "DARNER_MENU_S_RES",
+                        sv(sid::CFG_RES_COMPACT),
+                        opts_plain(&[
+                            ("720p", "720"),
+                            ("626p", "626"),
+                            ("540p", "540"),
+                            ("360p", "360"),
+                        ]),
+                        cx,
+                        on_action,
+                    ))
+                    .child(segmented_setting(
+                        state,
+                        "DARNER_MENU_FPS",
+                        "Frame Rate Cap",
+                        opts_plain(&[
+                            ("Uncapped", "none"),
+                            ("120", "120"),
+                            ("60", "60"),
+                            ("30", "30"),
+                        ]),
+                        cx,
+                        on_action,
+                    ))
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(segmented_setting(
+                        state,
+                        "DARNER_MENU_DLSS",
+                        sv(sid::CFG_UPSCALER_MODE),
+                        dlss_opts,
+                        cx,
+                        on_action,
+                    ))
+                    .child(segmented_setting(
+                        state,
+                        "DARNER_DLSS_PRESET",
+                        "Upscaler Model Revision",
+                        opts_plain(&[
+                            ("Default", "default"),
+                            ("Auto", "auto"),
+                            ("K", "k"),
+                            ("J", "j"),
+                            ("M", "m"),
+                            ("L", "l"),
+                        ]),
+                        cx,
+                        on_action,
+                    ))
+                    .child(switch_setting(
+                        state,
+                        "DARNER_HW_RT",
+                        "Hardware Ray Tracing",
+                        "Enable hardware acceleration structures where supported",
+                        cx,
+                        on_action,
+                    ))
+                    .child(switch_setting(
+                        state,
+                        "DARNER_BVH_BUILDER",
+                        "GPU BVH Builder",
+                        "Build ray-tracing geometry structures asynchronously on GPU",
+                        cx,
+                        on_action,
+                    ))
+            };
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::accent_cyan())
+                                .child("PICTURE PAGE"),
+                        )
+                        .child(components::segmented_selector(
+                            "cfg-pic-page",
+                            &picture_page_opts,
+                            &picture_page,
+                            cx,
+                            move |this, p, _| {
+                                on_action(this, ConfigAction::SetPicturePage(p));
+                            },
+                        )),
+                )
+                .child(page_body)
+        }
 
         ConfigSubTab::Lighting => div()
             .flex()

@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
 
 use fitlixo_core::adapters::OsCommandExecutor;
 use fitlixo_core::domain::bindings::KeyBindings;
@@ -14,7 +17,7 @@ use fitlixo_core::services::darner_service::{self, DarnerSdkStatus};
 use fitlixo_core::services::git_service::{self, RepoStatus};
 use fitlixo_core::services::package_validator::{PackageValidation, validate_package_dir};
 use fitlixo_core::services::provisioner::{
-    self, DependencyStatus, inspect_dependencies, resolve_darner_home,
+    self, DependencyStatus, ProvisionProgressUpdate, inspect_dependencies, resolve_darner_home,
 };
 use fitlixo_core::services::rig_doctor::{RigDoctorReport, kill_running_runtimes, run_rig_doctor};
 use fitlixo_core::services::saves_manager::{backup_saves, latest_log_file, summarize_frame_times};
@@ -47,9 +50,11 @@ pub enum ConfigSubTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderTarget {
     PackageDir,
+    CacheRoot,
     DarnerDir,
-    XMemDir,
+    DarnerHome,
     DataDir,
+    BuildCacheDir,
 }
 
 pub enum BgEvent {
@@ -61,6 +66,7 @@ pub enum BgEvent {
         darner: Result<String, String>,
         xmem: Result<String, String>,
     },
+    InstallProgress(ProvisionProgressUpdate),
     DepsProvisioned {
         res: Result<(), String>,
         release_tag: Option<String>,
@@ -76,11 +82,13 @@ pub enum BgEvent {
 pub struct AppState {
     pub wizard_active: bool,
     pub wizard_step: u8,
+    pub wizard_config_page: u8,
     pub wizard_build_from_source: bool,
     pub wizard_include_mfg: bool,
     pub wizard_run_darner_preload: bool,
     pub active_tab: NavSection,
     pub config_subtab: ConfigSubTab,
+    pub config_picture_page: u8,
     pub lockfile: FitLixoLockfile,
     pub f1_settings: F1Settings,
     pub key_bindings: KeyBindings,
@@ -92,6 +100,9 @@ pub struct AppState {
     pub source_repo: RepoStatus,
     pub darner_repo_probe: Option<Result<String, String>>,
     pub xmem_repo_probe: Option<Result<String, String>>,
+    pub install_progress: Option<ProvisionProgressUpdate>,
+    pub install_cancel: Arc<AtomicBool>,
+    pub operation_started_at: Option<Instant>,
     pub shader_progress: Option<ShaderProgressUpdate>,
     pub shader_report: Option<Result<ShaderRecompileReport, String>>,
     pub boot_certified: bool,
@@ -107,7 +118,19 @@ impl AppState {
     pub fn new() -> Self {
         let exec = OsCommandExecutor;
         let lock_path = FitLixoLockfile::default_path();
-        let lockfile = FitLixoLockfile::load_or_default(&lock_path);
+        let mut lockfile = FitLixoLockfile::load_or_default(&lock_path);
+        if let Some(pkg) = lockfile.package_dir.clone() {
+            if lockfile.cache_root.is_none() {
+                lockfile.cache_root = Some(pkg.join("fitlixo-cache"));
+            }
+            let root = lockfile.runtime_root();
+            if lockfile.build_cache_dir.ends_with("fitlixo-build") {
+                lockfile.build_cache_dir = root.join("build");
+            }
+            if lockfile.darner.darner_home.is_none() {
+                lockfile.darner.darner_home = Some(root.join("home"));
+            }
+        }
         let darner_cfg_path =
             F1Settings::darner_settings_path(lockfile.darner.darner_home.as_deref());
         let f1_settings = F1Settings::load_from_file(&darner_cfg_path);
@@ -133,11 +156,13 @@ impl AppState {
         Self {
             wizard_active,
             wizard_step: 1,
+            wizard_config_page: 0,
             wizard_build_from_source: false,
             wizard_include_mfg: recommend_mfg,
             wizard_run_darner_preload: true,
             active_tab: NavSection::Dashboard,
             config_subtab: ConfigSubTab::Picture,
+            config_picture_page: 0,
             lockfile,
             f1_settings,
             key_bindings,
@@ -149,6 +174,9 @@ impl AppState {
             source_repo,
             darner_repo_probe: None,
             xmem_repo_probe: None,
+            install_progress: None,
+            install_cancel: Arc::new(AtomicBool::new(false)),
+            operation_started_at: None,
             shader_progress: None,
             shader_report: None,
             boot_certified,
@@ -343,7 +371,61 @@ impl AppState {
 
     pub fn reopen_wizard(&mut self, step: u8) {
         self.wizard_active = true;
-        self.wizard_step = step.clamp(1, 5);
+        self.wizard_step = step.clamp(1, 6);
+    }
+
+    pub fn cancel_active_operation(&mut self) {
+        if self.busy {
+            self.install_cancel.store(true, Ordering::Relaxed);
+            self.push_log("[!] Cancellation requested — terminating active worker...");
+        }
+    }
+
+    pub fn can_advance_wizard_step(&self, step: u8) -> (bool, &'static str) {
+        if self.busy {
+            return (false, "Wait for active operation or cancel first");
+        }
+        match step {
+            1 => (true, ""),
+            2 => {
+                if self.pkg_validation.as_ref().is_some_and(|v| v.is_valid) {
+                    (true, "")
+                } else {
+                    (false, "Select a valid game directory first")
+                }
+            }
+            3 => {
+                if self.lockfile.darner.repo_url.trim().is_empty() {
+                    (false, "Provide a valid runtime repository URL")
+                } else if self.darner_repo_probe.as_ref().is_some_and(|r| r.is_ok()) {
+                    (true, "")
+                } else {
+                    (false, "Click Probe Mirrors to verify reachability")
+                }
+            }
+            4 => (true, ""),
+            5 => {
+                if self.deps_status.core_ready_for_darner() {
+                    (true, "")
+                } else {
+                    (false, "Install required dependencies first")
+                }
+            }
+            6 => {
+                if self.boot_certified || self.shader_report.as_ref().is_some_and(|r| r.is_ok()) {
+                    (true, "")
+                } else {
+                    (false, "Prepare shader cache before finishing")
+                }
+            }
+            _ => (true, ""),
+        }
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.operation_started_at
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0)
     }
 
     pub fn poll_events(&mut self) -> bool {
@@ -356,15 +438,23 @@ impl AppState {
                     match target {
                         FolderTarget::PackageDir => {
                             let val = validate_package_dir(&path);
-                            self.lockfile.package_dir = Some(val.dir.clone());
+                            self.lockfile.bind_runtime_under_game_dir(&val.dir);
+                            let rt_root = self.lockfile.runtime_root();
+                            let _ = std::fs::create_dir_all(&rt_root);
+                            let _ = std::fs::create_dir_all(&self.lockfile.data_dir);
+                            let _ = std::fs::create_dir_all(&self.lockfile.build_cache_dir);
+                            if let Some(ref home) = self.lockfile.darner.darner_home {
+                                let _ = std::fs::create_dir_all(home);
+                            }
                             if let Some(exe) = &val.exe_name {
                                 self.lockfile.package_exe_name = exe.clone();
                             }
+                            self.save_f1_settings();
                             if val.is_valid {
                                 self.push_log(format!(
-                                    "[+] Valid GDK package: {} ({} DLLs)",
+                                    "[+] Game directory set: {} | Cache root: {}",
                                     val.dir.display(),
-                                    val.dll_count
+                                    rt_root.display()
                                 ));
                             } else {
                                 self.push_log(format!(
@@ -373,18 +463,51 @@ impl AppState {
                                 ));
                             }
                         }
+                        FolderTarget::CacheRoot => {
+                            self.lockfile.bind_cache_root(&path);
+                            let _ = std::fs::create_dir_all(&path);
+                            let _ = std::fs::create_dir_all(&self.lockfile.darner.darner_dir);
+                            let _ = std::fs::create_dir_all(&self.lockfile.data_dir);
+                            let _ = std::fs::create_dir_all(&self.lockfile.build_cache_dir);
+                            if let Some(ref home) = self.lockfile.darner.darner_home {
+                                let _ = std::fs::create_dir_all(home);
+                            }
+                            self.save_f1_settings();
+                            self.push_log(format!(
+                                "[+] Unified cache & build workspace moved to {}",
+                                path.display()
+                            ));
+                        }
                         FolderTarget::DarnerDir => {
                             self.lockfile.darner.darner_dir = path.clone();
-                            self.lockfile.darner.darner_exe_path = Some(path.join("darner.exe"));
-                            self.push_log(format!("[+] Darner dir set: {}", path.display()));
+                            self.lockfile.darner.darner_exe_path = None;
+                            let _ = std::fs::create_dir_all(&path);
+                            self.push_log(format!(
+                                "[+] Runtime binaries dir set: {}",
+                                path.display()
+                            ));
                         }
-                        FolderTarget::XMemDir => {
-                            self.lockfile.xmem.xmem_dir = path.clone();
-                            self.push_log(format!("[+] XMem dir set: {}", path.display()));
+                        FolderTarget::DarnerHome => {
+                            self.lockfile.darner.darner_home = Some(path.clone());
+                            let _ = std::fs::create_dir_all(&path);
+                            self.save_f1_settings();
+                            self.push_log(format!(
+                                "[+] Shader cache & SDK home set: {}",
+                                path.display()
+                            ));
+                        }
+                        FolderTarget::BuildCacheDir => {
+                            self.lockfile.build_cache_dir = path.clone();
+                            let _ = std::fs::create_dir_all(&path);
+                            self.push_log(format!(
+                                "[+] Cargo build & temp cache set: {}",
+                                path.display()
+                            ));
                         }
                         FolderTarget::DataDir => {
                             self.lockfile.data_dir = path.clone();
-                            self.push_log(format!("[+] Data dir set: {}", path.display()));
+                            let _ = std::fs::create_dir_all(&path);
+                            self.push_log(format!("[+] Vault & saves dir set: {}", path.display()));
                         }
                     }
                     self.save_lock();
@@ -392,17 +515,23 @@ impl AppState {
                 BgEvent::RigDoctor(report) => {
                     self.rig = report;
                     self.busy = false;
+                    self.operation_started_at = None;
                     self.push_log("[+] Rig Doctor & CUDA UVA diagnostics refreshed.");
                 }
                 BgEvent::SourceRepoStatus(status) => {
                     self.source_repo = status;
                     self.busy = false;
+                    self.operation_started_at = None;
                 }
                 BgEvent::RepoProbes { darner, xmem } => {
                     self.darner_repo_probe = Some(darner);
                     self.xmem_repo_probe = Some(xmem);
                     self.busy = false;
+                    self.operation_started_at = None;
                     self.push_log("[+] Completed live repository health probes.");
+                }
+                BgEvent::InstallProgress(progress) => {
+                    self.install_progress = Some(progress);
                 }
                 BgEvent::DepsProvisioned {
                     res,
@@ -417,9 +546,23 @@ impl AppState {
                     }
                     self.save_lock();
                     self.busy = false;
+                    self.operation_started_at = None;
+                    self.install_cancel.store(false, Ordering::Relaxed);
                     match res {
-                        Ok(()) => self.push_log("[+] All runtime & SDK dependencies provisioned."),
-                        Err(e) => self.push_log(format!("[-] Provisioning failed: {e}")),
+                        Ok(()) => {
+                            self.install_progress = Some(ProvisionProgressUpdate {
+                                stage_idx: 5,
+                                stage_total: 5,
+                                stage_label: "Verified".to_string(),
+                                detail: "Runtime and SDK components are ready.".to_string(),
+                                ratio: 1.0,
+                            });
+                            self.push_log("[+] All runtime & SDK dependencies provisioned.");
+                        }
+                        Err(e) => {
+                            self.install_progress = None;
+                            self.push_log(format!("[-] Provisioning failed: {e}"));
+                        }
                     }
                 }
                 BgEvent::ShaderProgress(progress) => {
@@ -427,6 +570,7 @@ impl AppState {
                 }
                 BgEvent::ShaderFinished(res) => {
                     self.busy = false;
+                    self.operation_started_at = None;
                     match &res {
                         Ok(rep) => {
                             self.save_f1_settings();
@@ -444,14 +588,17 @@ impl AppState {
                     self.lockfile.darner.release_tag = tag.clone();
                     self.save_lock();
                     self.busy = false;
+                    self.operation_started_at = None;
                     self.push_log(format!("[+] Darner release {tag} ready."));
                 }
                 BgEvent::StudioUpdate(res) => {
                     self.studio_update = Some(res);
                     self.busy = false;
+                    self.operation_started_at = None;
                 }
                 BgEvent::TaskFinished(msg) => {
                     self.busy = false;
+                    self.operation_started_at = None;
                     self.refresh_local_status();
                     self.push_log(msg);
                 }
@@ -498,9 +645,24 @@ impl AppState {
             return;
         }
         self.busy = true;
+        self.operation_started_at = Some(Instant::now());
+        self.install_cancel.store(false, Ordering::Relaxed);
+        self.install_progress = Some(ProvisionProgressUpdate {
+            stage_idx: 1,
+            stage_total: if self.wizard_include_mfg { 5 } else { 4 },
+            stage_label: if self.wizard_build_from_source {
+                "Source & Cargo Build".to_string()
+            } else {
+                "Runtime Release".to_string()
+            },
+            detail: "Initializing runtime workspace...".to_string(),
+            ratio: 0.02,
+        });
+        self.save_f1_settings();
         let mut lock = self.lockfile.clone();
         let build_from_source = self.wizard_build_from_source;
         let include_mfg = self.wizard_include_mfg;
+        let cancel = self.install_cancel.clone();
         let tx = self.tx.clone();
         self.push_log(
             "[*] Starting integrated runtime + SDK provisioning (Agility, Streamline/DLSS, FSR3)...",
@@ -511,11 +673,17 @@ impl AppState {
             let mut log_fn = |line: String| {
                 let _ = tx_log.send(BgEvent::Log(line));
             };
+            let tx_prog = tx.clone();
+            let mut prog_fn = |update: ProvisionProgressUpdate| {
+                let _ = tx_prog.send(BgEvent::InstallProgress(update));
+            };
             let res = provisioner::provision_full_stack(
                 &mut lock,
                 build_from_source,
                 include_mfg,
+                &cancel,
                 &mut log_fn,
+                &mut prog_fn,
             );
             let _ = tx.send(BgEvent::DepsProvisioned {
                 res,
@@ -530,6 +698,7 @@ impl AppState {
             return;
         }
         self.busy = true;
+        self.operation_started_at = Some(Instant::now());
         self.shader_report = None;
         let mut lock = self.lockfile.clone();
         let mut f1 = self.f1_settings.clone();
@@ -542,7 +711,7 @@ impl AppState {
 
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
-            let res = shader_recompiler::run_fast_shader_recompilation(
+            let mut res = shader_recompiler::run_fast_shader_recompilation(
                 &mut lock,
                 &mut f1,
                 phys_mb,
@@ -552,7 +721,7 @@ impl AppState {
                 },
             );
 
-            if let Ok(ref rep) = res
+            if res.is_ok()
                 && run_darner_preload
                 && let Some(pkg_dir) = lock.package_dir.as_deref()
             {
@@ -561,13 +730,14 @@ impl AppState {
                     .darner_exe_path
                     .clone()
                     .unwrap_or_else(|| lock.darner.darner_dir.join("darner.exe"));
+                let workers = res.as_ref().map(|r| r.recommended_workers).unwrap_or(4);
                 if darner_exe.exists() {
                     let tx_p = tx.clone();
                     let tx_l = tx.clone();
                     if let Err(e) = shader_recompiler::run_darner_headless_preload(
                         &darner_exe,
                         pkg_dir,
-                        rep.recommended_workers,
+                        workers,
                         Some(&darner_home),
                         |u| {
                             let _ = tx_p.send(BgEvent::ShaderProgress(u));
@@ -577,9 +747,17 @@ impl AppState {
                         },
                     ) {
                         let _ = tx.send(BgEvent::Log(format!(
-                            "[!] Optional Darner headless preload skipped: {e}"
+                            "[-] Darner shader preload failed: {e}"
                         )));
+                        res = Err(e);
                     }
+                } else {
+                    let err_msg = format!(
+                        "Runtime executable not found at {} — install dependencies first.",
+                        darner_exe.display()
+                    );
+                    let _ = tx.send(BgEvent::Log(format!("[-] {err_msg}")));
+                    res = Err(err_msg);
                 }
             }
 
@@ -630,9 +808,18 @@ impl AppState {
                     ));
                     return;
                 }
+                let tmp_dir = darner_cfg
+                    .darner_home
+                    .as_deref()
+                    .and_then(|h| h.parent())
+                    .map(|p| p.join("tmp"))
+                    .unwrap_or_else(|| darner_cfg.darner_dir.join("tmp"));
+                let _ = std::fs::create_dir_all(&tmp_dir);
                 let mut cmd = Command::new(&exe);
                 cmd.args(&args);
                 cmd.env("DARNER_PRELOAD", "0");
+                cmd.env("TMP", &tmp_dir);
+                cmd.env("TEMP", &tmp_dir);
                 for (k, v) in envs {
                     cmd.env(k, v);
                 }
