@@ -12,7 +12,7 @@ chrono = { version = "0.4", features = ["serde"] }
 directories = "6.0"
 hex = "0.4"
 qrcodegen = "1.8"
-rand_chacha = "0.3"
+rand_chacha = "0.9"
 rsa = "0.9"
 semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
