@@ -1,0 +1,41 @@
+diff --git a/apps/darner/src/translate.rs b/apps/darner/src/translate.rs
+index f448804..ffd2b74 100644
+--- a/apps/darner/src/translate.rs
++++ b/apps/darner/src/translate.rs
+@@ -584,6 +584,8 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+         }
+     }
+     let total_bytes: u64 = files.iter().map(|f| f.1).sum();
++    println!("scanning {} shader files ({:.0} MB) ...", files.len(), total_bytes as f64 / 1e6);
++    let _ = std::io::Write::flush(&mut std::io::stdout());
+     let mut bytes_before = 0;
+     for (index, (path, len)) in files.iter().enumerate() {
+         let at = (index + 1, files.len(), bytes_before, total_bytes);
+@@ -601,8 +603,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+             match contain_panic(|| darner_hle::modules::d3d12x::precompile(&bytes)) {
+                 Ok(_) => {
+                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+-                    if n.is_multiple_of(1000) {
++                    if n == 1 || n.is_multiple_of(100) {
+                         println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
++                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                     }
+                 }
+                 Err(why) => {
+diff --git a/apps/darner/src/warm.rs b/apps/darner/src/warm.rs
+index b2062cb..05fca7b 100644
+--- a/apps/darner/src/warm.rs
++++ b/apps/darner/src/warm.rs
+@@ -279,9 +279,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+                                 state.0.push(ms);
+                                 state.1 += usize::from(!there);
+                                 let count = state.0.len();
+-                                // (Every 200: the preload's window shows them as a bar.)
+-                                if count.is_multiple_of(200) {
++                                // (Every 50: FitLixo and the preload window stream live progress.)
++                                if count == 1 || count.is_multiple_of(50) {
+                                     println!("{count} of {}, {:.0} s", total, began.elapsed().as_secs_f64());
++                                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                                 }
+                                 drop(state);
+                                 // One with no host pipeline was left out (a

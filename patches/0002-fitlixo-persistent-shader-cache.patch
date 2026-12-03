@@ -1,0 +1,44 @@
+diff --git a/apps/darner/src/play.rs b/apps/darner/src/play.rs
+index 82c251e..5c026e8 100644
+--- a/apps/darner/src/play.rs
++++ b/apps/darner/src/play.rs
+@@ -501,7 +501,15 @@ const TRANSLATOR_MARK: &str = "translator.txt";
+ /// for a cache folder the caller named (`DARNER_CACHE_DIR`: benches and A/B
+ /// runs share one between builds), nor with `DARNER_KEEP_OLD_SHADERS=1`.
+ pub(crate) fn clear_stale_shaders(named_cache: bool) {
+-    if named_cache || std::env::var_os("DARNER_KEEP_OLD_SHADERS").is_some_and(|v| v == "1") {
++    let keep = std::env::var_os("DARNER_FORCE_CLEAN_SHADERS").is_none_or(|v| v != "1")
++        && std::env::var_os("DARNER_KEEP_OLD_SHADERS").is_none_or(|v| v != "0");
++    if named_cache || keep {
++        if let Some(id) = darner_hle::modules::d3d12x::shader_translator_id()
++            && let Ok(cfg) = darner_core::Config::load()
++        {
++            let _ = std::fs::create_dir_all(&cfg.cache_dir);
++            let _ = std::fs::write(cfg.cache_dir.join(TRANSLATOR_MARK), id);
++        }
+         return;
+     }
+     let Some(id) = darner_hle::modules::d3d12x::shader_translator_id() else { return };
+@@ -2071,16 +2079,17 @@ pub(crate) struct Ready {
+ /// pipeline book has no host pipelines made from it (deleted by hand, cleared,
+ /// or of an earlier translator).
+ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
+-    if ready.warmup_mark.is_some() {
+-        return ready.warmup_mark.clone();
+-    }
+-    // A start whose shaders are not fully preloaded opens the preload window (user, 2026-12-02);
+-    // `DARNER_FIRST_START_PRELOAD=0`: only F1's PRELOAD SHADERS preloads. Not on a restart.
+     if std::env::var("DARNER_FIRST_START_PRELOAD").as_deref() == Ok("0") || relaunched() {
+         return None;
+     }
+     let cfg = darner_core::Config::load().ok()?;
+     let empty = needs_pipelines(&cfg.cache_dir.join("pipelines"));
++    if !empty && std::env::var_os("DARNER_FORCE_PRELOAD").is_none_or(|v| v != "1") {
++        return None;
++    }
++    if ready.warmup_mark.is_some() {
++        return ready.warmup_mark.clone();
++    }
+     if empty && ready.preload_mark.is_some() {
+         println!("The shader cache has no pipelines made for this version: preloading shaders before the game starts.");
+         println!("This can take a while.");

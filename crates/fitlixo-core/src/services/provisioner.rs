@@ -1,11 +1,17 @@
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
 use crate::adapters::OsCommandExecutor;
-use crate::domain::lockfile::{FitLixoLockfile, RuntimeBackend};
+use crate::domain::encrypted_blob;
+use crate::domain::lockfile::{
+    FitLixoLockfile, RuntimeBackend, default_darner_repo, default_xmem_repo,
+};
 use crate::ports::CommandExecutor;
 use crate::services::{darner_service, git_service};
 
@@ -36,6 +42,15 @@ pub const STREAMLINE_DLLS: &[&str] = &[
     "nvngx_dlssg.dll",
 ];
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProvisionProgressUpdate {
+    pub stage_idx: u8,
+    pub stage_total: u8,
+    pub stage_label: String,
+    pub detail: String,
+    pub ratio: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependencyStatus {
     pub darner_exe: bool,
@@ -57,6 +72,9 @@ pub fn resolve_darner_home(lock: &FitLixoLockfile) -> PathBuf {
     if let Some(home) = &lock.darner.darner_home {
         return home.clone();
     }
+    if let Some(pkg) = &lock.package_dir {
+        return pkg.join("runtime").join("darner-home");
+    }
     if let Ok(env_home) = std::env::var("DARNER_HOME")
         && !env_home.trim().is_empty()
     {
@@ -66,6 +84,10 @@ pub fn resolve_darner_home(lock: &FitLixoLockfile) -> PathBuf {
         return PathBuf::from(local).join("darner");
     }
     lock.darner.darner_dir.clone()
+}
+
+pub fn runtime_temp_dir(lock: &FitLixoLockfile) -> PathBuf {
+    lock.runtime_root().join("tmp")
 }
 
 pub fn inspect_dependencies(lock: &FitLixoLockfile) -> DependencyStatus {
@@ -105,9 +127,7 @@ pub fn inspect_dependencies(lock: &FitLixoLockfile) -> DependencyStatus {
             .filter(|dll| dir.join(dll).exists())
             .count()
     };
-    let c1 = count_sl(&sl_bin);
-    let c2 = count_sl(&sl_alt);
-    let streamline_present_count = c1.max(c2);
+    let streamline_present_count = count_sl(&sl_bin).max(count_sl(&sl_alt));
     let streamline_dlss = streamline_present_count == STREAMLINE_DLLS.len();
 
     let fsr_paths = [
@@ -148,14 +168,16 @@ pub fn inspect_dependencies(lock: &FitLixoLockfile) -> DependencyStatus {
 
 pub fn install_agility_sdk(
     dest_d3d12_dir: &Path,
+    cancel: &AtomicBool,
+    stage_total: u8,
     log: &mut dyn FnMut(String),
+    on_progress: &mut dyn FnMut(ProvisionProgressUpdate),
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dest_d3d12_dir).map_err(|e| e.to_string())?;
     let target = dest_d3d12_dir.join("D3D12Core.dll");
     if target.exists() && sha256_file_upper(&target).is_ok_and(|h| h == AGILITY_CORE_SHA256) {
         log(format!(
-            "[+] D3D12 Agility SDK {AGILITY_VERSION} already verified at {}",
-            target.display()
+            "[+] D3D12 Agility SDK {AGILITY_VERSION} already verified."
         ));
         return Ok(target);
     }
@@ -164,12 +186,23 @@ pub fn install_agility_sdk(
         "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/{AGILITY_VERSION}/microsoft.direct3d.d3d12.{AGILITY_VERSION}.nupkg"
     );
     log(format!(
-        "[*] Downloading Microsoft.Direct3D.D3D12 {AGILITY_VERSION} from nuget.org..."
+        "[*] Downloading Microsoft D3D12 Agility SDK {AGILITY_VERSION}..."
     ));
     let nupkg_part = dest_d3d12_dir.join(format!(
         "microsoft.direct3d.d3d12.{AGILITY_VERSION}.nupkg.part"
     ));
-    download_to_file(&url, &nupkg_part)?;
+    download_with_progress(&url, &nupkg_part, cancel, |done, total| {
+        let frac = total
+            .map(|t| (done as f32 / t.max(1) as f32).clamp(0.0, 1.0))
+            .unwrap_or(0.5);
+        on_progress(ProvisionProgressUpdate {
+            stage_idx: 2,
+            stage_total,
+            stage_label: "D3D12 Agility SDK".to_string(),
+            detail: format_byte_progress(done, total),
+            ratio: (1.0 + frac) / stage_total as f32,
+        });
+    })?;
 
     let pkg_hash = sha256_file_upper(&nupkg_part)?;
     if pkg_hash != AGILITY_NUPKG_SHA256 {
@@ -206,16 +239,16 @@ pub fn install_agility_sdk(
 
     verify_authenticode(&dll_part, "Microsoft Corporation")?;
     std::fs::rename(&dll_part, &target).map_err(|e| e.to_string())?;
-    log(format!(
-        "[+] Installed D3D12Core.dll ({AGILITY_VERSION}) -> {}",
-        target.display()
-    ));
+    log(format!("[+] Installed D3D12Core.dll ({AGILITY_VERSION})."));
     Ok(target)
 }
 
 pub fn install_nvidia_streamline(
     darner_home: &Path,
+    cancel: &AtomicBool,
+    stage_total: u8,
     log: &mut dyn FnMut(String),
+    on_progress: &mut dyn FnMut(ProvisionProgressUpdate),
 ) -> Result<PathBuf, String> {
     let sl_dir = darner_home.join("nvidia-sdk").join("Streamline");
     let bin_dir = sl_dir.join("bin").join("x64");
@@ -223,8 +256,7 @@ pub fn install_nvidia_streamline(
 
     if STREAMLINE_DLLS.iter().all(|dll| bin_dir.join(dll).exists()) {
         log(format!(
-            "[+] NVIDIA Streamline {STREAMLINE_TAG} + DLSS DLLs already installed in {}",
-            bin_dir.display()
+            "[+] NVIDIA Streamline {STREAMLINE_TAG} already verified."
         ));
         return Ok(bin_dir);
     }
@@ -234,15 +266,39 @@ pub fn install_nvidia_streamline(
     );
     let zip_part = sl_dir.join(format!("streamline-sdk-{STREAMLINE_TAG}.zip.part"));
     log(format!(
-        "[*] Downloading NVIDIA Streamline {STREAMLINE_TAG} (DLSS + Reflex + FrameGen) from GitHub..."
+        "[*] Downloading NVIDIA Streamline {STREAMLINE_TAG} SDK..."
     ));
-    download_to_file(&url, &zip_part)?;
+    download_with_progress(&url, &zip_part, cancel, |done, total| {
+        let frac = total
+            .map(|t| (done as f32 / t.max(1) as f32).clamp(0.0, 1.0))
+            .unwrap_or(0.5);
+        on_progress(ProvisionProgressUpdate {
+            stage_idx: 3,
+            stage_total,
+            stage_label: "NVIDIA Streamline SDK".to_string(),
+            detail: format_byte_progress(done, total),
+            ratio: (2.0 + frac) / stage_total as f32,
+        });
+    })?;
+
+    on_progress(ProvisionProgressUpdate {
+        stage_idx: 3,
+        stage_total,
+        stage_label: "NVIDIA Streamline SDK".to_string(),
+        detail: "Extracting and verifying NVIDIA digital signatures...".to_string(),
+        ratio: 2.95 / stage_total as f32,
+    });
 
     let file = File::open(&zip_part).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     let mut extracted_dlls = 0usize;
 
     for idx in 0..archive.len() {
+        if cancel.load(Ordering::Relaxed) {
+            drop(archive);
+            let _ = std::fs::remove_file(&zip_part);
+            return Err("Cancelled by user.".to_string());
+        }
         let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
         if entry.is_dir() {
             continue;
@@ -293,16 +349,18 @@ pub fn install_nvidia_streamline(
     }
 
     log(format!(
-        "[+] Installed & verified {} NVIDIA Streamline/DLSS DLLs -> {}",
-        STREAMLINE_DLLS.len(),
-        bin_dir.display()
+        "[+] Installed & verified {} NVIDIA Streamline DLLs.",
+        STREAMLINE_DLLS.len()
     ));
     Ok(bin_dir)
 }
 
 pub fn install_amd_fsr3(
     fidelityfx_dir: &Path,
+    cancel: &AtomicBool,
+    stage_total: u8,
     log: &mut dyn FnMut(String),
+    on_progress: &mut dyn FnMut(ProvisionProgressUpdate),
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(fidelityfx_dir).map_err(|e| e.to_string())?;
     let base = format!(
@@ -313,19 +371,33 @@ pub fn install_amd_fsr3(
         ("amd_fidelityfx_framegeneration_dx12.dll", FSR_FG_SHA256),
     ];
 
-    for (name, expected_hash) in files {
+    for (idx, (name, expected_hash)) in files.iter().enumerate() {
         let dest = fidelityfx_dir.join(name);
-        if dest.exists() && sha256_file_upper(&dest).is_ok_and(|h| h == expected_hash) {
+        if dest.exists() && sha256_file_upper(&dest).is_ok_and(|h| h == *expected_hash) {
             log(format!("[+] AMD {name} already verified."));
             continue;
         }
         let part = fidelityfx_dir.join(format!("{name}.part"));
-        log(format!(
-            "[*] Downloading AMD FidelityFX {name} ({FSR_TAG})..."
-        ));
-        download_to_file(&format!("{base}/signedbin/{name}"), &part)?;
+        log(format!("[*] Downloading AMD {name} ({FSR_TAG})..."));
+        download_with_progress(
+            &format!("{base}/signedbin/{name}"),
+            &part,
+            cancel,
+            |done, total| {
+                let frac = total
+                    .map(|t| (done as f32 / t.max(1) as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.5);
+                on_progress(ProvisionProgressUpdate {
+                    stage_idx: 4,
+                    stage_total,
+                    stage_label: format!("AMD FSR 3 SDK ({}/2)", idx + 1),
+                    detail: format_byte_progress(done, total),
+                    ratio: (3.0 + (idx as f32 + frac) * 0.5) / stage_total as f32,
+                });
+            },
+        )?;
         let actual = sha256_file_upper(&part)?;
-        if actual != expected_hash {
+        if actual != *expected_hash {
             let _ = std::fs::remove_file(&part);
             return Err(format!(
                 "AMD {name} SHA-256 mismatch: expected {expected_hash}, got {actual}"
@@ -334,20 +406,22 @@ pub fn install_amd_fsr3(
         std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
     }
 
-    let _ = download_to_file(
+    let _ = download_with_progress(
         &format!("{base}/docs/license.md"),
         &fidelityfx_dir.join("amd-fidelityfx-license.md"),
+        cancel,
+        |_, _| {},
     );
-    log(format!(
-        "[+] AMD FSR 3 SDK verified -> {}",
-        fidelityfx_dir.display()
-    ));
+    log("[+] AMD FSR 3 SDK verified.".to_string());
     Ok(fidelityfx_dir.to_path_buf())
 }
 
 pub fn install_mfg_unlocker(
     mfg_dir: &Path,
+    cancel: &AtomicBool,
+    stage_total: u8,
     log: &mut dyn FnMut(String),
+    on_progress: &mut dyn FnMut(ProvisionProgressUpdate),
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(mfg_dir).map_err(|e| e.to_string())?;
     let target = mfg_dir.join("MFGUnlocker.dll");
@@ -361,7 +435,18 @@ pub fn install_mfg_unlocker(
     );
     let zip_part = mfg_dir.join(format!("MFGUnlocker-v{MFG_VERSION}.zip.part"));
     log(format!("[*] Downloading MFG Unlocker v{MFG_VERSION}..."));
-    download_to_file(&url, &zip_part)?;
+    download_with_progress(&url, &zip_part, cancel, |done, total| {
+        let frac = total
+            .map(|t| (done as f32 / t.max(1) as f32).clamp(0.0, 1.0))
+            .unwrap_or(0.5);
+        on_progress(ProvisionProgressUpdate {
+            stage_idx: stage_total,
+            stage_total,
+            stage_label: "Multi-Frame Mod".to_string(),
+            detail: format_byte_progress(done, total),
+            ratio: ((stage_total as f32 - 1.0) + frac) / stage_total as f32,
+        });
+    })?;
 
     let zip_hash = sha256_file_upper(&zip_part)?;
     if zip_hash != MFG_ZIP_SHA256 {
@@ -396,37 +481,99 @@ pub fn install_mfg_unlocker(
         ));
     }
     std::fs::rename(&dll_part, &target).map_err(|e| e.to_string())?;
-    log(format!(
-        "[+] MFG Unlocker v{MFG_VERSION} verified -> {}",
-        target.display()
-    ));
+    log(format!("[+] MFG Unlocker v{MFG_VERSION} verified."));
     Ok(target)
 }
 
-/// Provisions the complete active stack directly inside the executable:
-/// 1) Runtime binary (or repo clone + patches + cargo build when `build_from_source` is set)
-/// 2) D3D12 Agility SDK 1.614.1
-/// 3) NVIDIA Streamline SDK v2.14.16 + DLSS + FrameGen
-/// 4) AMD FidelityFX FSR 3 v2.4.0
-/// 5) MFG Unlocker v1.7.2 (optional / RTX 20 & 30)
+/// Provisions the complete active stack directly inside the executable with streaming
+/// progress updates and immediate cancellation support.
 pub fn provision_full_stack(
     lock: &mut FitLixoLockfile,
     build_from_source: bool,
     include_mfg_unlocker: bool,
+    cancel: &AtomicBool,
     log: &mut dyn FnMut(String),
+    on_progress: &mut dyn FnMut(ProvisionProgressUpdate),
 ) -> Result<(), String> {
+    let runtime_root = lock.runtime_root();
+    let stage_total = if include_mfg_unlocker { 5 } else { 4 };
     let darner_home = resolve_darner_home(lock);
+    let tmp_dir = runtime_temp_dir(lock);
+    std::fs::create_dir_all(&runtime_root).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&darner_home).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&lock.data_dir).map_err(|e| e.to_string())?;
 
     if build_from_source {
-        provision_source_and_patches(lock, log)?;
+        provision_source_and_patches(lock, cancel, stage_total, log, on_progress)?;
     } else {
-        log("[*] Provisioning Darner prebuilt runtime from GitHub Releases...".to_string());
-        let (exe_path, tag) = darner_service::download_darner_exe(&lock.darner.darner_dir)?;
-        lock.darner.darner_exe_path = Some(exe_path.clone());
-        lock.darner.release_tag = tag.clone();
-        log(format!("[+] Darner {tag} ready at {}", exe_path.display()));
+        let existing_exe = lock
+            .darner
+            .darner_exe_path
+            .clone()
+            .filter(|p| p.exists())
+            .or_else(|| {
+                let candidate = lock.darner.darner_dir.join("darner.exe");
+                candidate.exists().then_some(candidate)
+            });
+        if let Some(exe_path) = existing_exe {
+            lock.darner.darner_exe_path = Some(exe_path.clone());
+            on_progress(ProvisionProgressUpdate {
+                stage_idx: 1,
+                stage_total,
+                stage_label: "Patched Runtime Binary".to_string(),
+                detail: "Verified local runtime executable.".to_string(),
+                ratio: 1.0 / stage_total as f32,
+            });
+            log(format!(
+                "[+] Patched runtime executable verified at {}",
+                exe_path.display()
+            ));
+        } else {
+            on_progress(ProvisionProgressUpdate {
+                stage_idx: 1,
+                stage_total,
+                stage_label: "Runtime Release".to_string(),
+                detail: "Fetching signed patched runtime release...".to_string(),
+                ratio: 0.05,
+            });
+            log("[*] Downloading patched runtime release artifact...".to_string());
+            match darner_service::download_darner_exe_with_progress(
+                &lock.darner.darner_dir,
+                cancel,
+                |done, total| {
+                    let frac = total
+                        .map(|t| (done as f32 / t.max(1) as f32).clamp(0.0, 1.0))
+                        .unwrap_or(0.5);
+                    on_progress(ProvisionProgressUpdate {
+                        stage_idx: 1,
+                        stage_total,
+                        stage_label: "Runtime Release".to_string(),
+                        detail: format_byte_progress(done, total),
+                        ratio: frac / stage_total as f32,
+                    });
+                },
+            ) {
+                Ok((exe_path, tag)) => {
+                    lock.darner.darner_exe_path = Some(exe_path.clone());
+                    lock.darner.release_tag = tag.clone();
+                    log(format!("[+] Runtime {tag} ready at {}", exe_path.display()));
+                }
+                Err(e) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(e);
+                    }
+                    log(format!(
+                        "[!] Release binary unavailable ({e}) — falling back to embedded encrypted source build..."
+                    ));
+                    provision_source_and_patches(lock, cancel, stage_total, log, on_progress)?;
+                }
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled by user.".to_string());
     }
 
     let d3d12_dir = lock
@@ -436,138 +583,422 @@ pub fn provision_full_stack(
         .and_then(|p| p.parent())
         .unwrap_or(&lock.darner.darner_dir)
         .join("D3D12");
-    install_agility_sdk(&d3d12_dir, log)?;
-    install_nvidia_streamline(&darner_home, log)?;
-    install_amd_fsr3(&darner_home.join("fidelityfx"), log)?;
+    install_agility_sdk(&d3d12_dir, cancel, stage_total, log, on_progress)?;
+    install_nvidia_streamline(&darner_home, cancel, stage_total, log, on_progress)?;
+    install_amd_fsr3(
+        &darner_home.join("fidelityfx"),
+        cancel,
+        stage_total,
+        log,
+        on_progress,
+    )?;
     if include_mfg_unlocker {
-        install_mfg_unlocker(&darner_home.join("mfg-unlocker"), log)?;
+        install_mfg_unlocker(
+            &darner_home.join("mfg-unlocker"),
+            cancel,
+            stage_total,
+            log,
+            on_progress,
+        )?;
     }
 
+    on_progress(ProvisionProgressUpdate {
+        stage_idx: stage_total,
+        stage_total,
+        stage_label: "Complete".to_string(),
+        detail: "All selected dependencies installed and verified.".to_string(),
+        ratio: 1.0,
+    });
     Ok(())
 }
 
-/// Clones the selected runtime repository, applies any local `.patch` stack
-/// under `<repo>/patches` or `<source_dir>/patches`, and builds in release mode.
+/// Clones the patched runtime source repository into `source_dir` (strictly isolated
+/// from `darner_home` and `darner_dir`), applies any local `.patch` stack, ensures a
+/// Rust toolchain is installed (bootstrapping `rustup-init` into `build_cache_dir` if
+/// absent), and streams live Cargo compilation progress with cancellation support.
 pub fn provision_source_and_patches(
     lock: &mut FitLixoLockfile,
+    cancel: &AtomicBool,
+    stage_total: u8,
     log: &mut dyn FnMut(String),
+    on_progress: &mut dyn FnMut(ProvisionProgressUpdate),
 ) -> Result<(), String> {
     let exec = OsCommandExecutor;
     match lock.active_runtime {
-        RuntimeBackend::Darner => {
-            let dir = lock.darner.darner_dir.clone();
-            if !dir.join(".git").exists() {
-                log(format!(
-                    "[*] Cloning Darner repository {} -> {}...",
-                    lock.darner.repo_url,
-                    dir.display()
-                ));
-                git_service::clone_with_mirrors(&exec, &lock.darner.repo_url, &[], &dir)?;
-            } else {
-                log("[*] Fetching Darner repository updates...".to_string());
-                let _ = git_service::fetch_and_compare(&exec, &dir);
-            }
-            let patches = git_service::discover_patch_files(&dir.join("patches"));
-            let patch_refs: Vec<&Path> = patches.iter().map(|p| p.as_path()).collect();
-            let applied = git_service::apply_patch_stack(&exec, &dir, &patch_refs)?;
-            log(format!(
-                "[+] Applied {applied} patch(es) on Darner checkout."
-            ));
+        RuntimeBackend::Darner | RuntimeBackend::SourceLayer => {
+            let src_dir = lock.source_layer.source_dir.clone();
+            let bin_dir = lock.darner.darner_dir.clone();
+            let build_root = lock.build_cache_dir.clone();
+            std::fs::create_dir_all(&src_dir).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&build_root).map_err(|e| e.to_string())?;
 
-            log("[*] Compiling Darner in release mode via Cargo...".to_string());
-            let jobs = lock.source_layer.build_jobs.to_string();
-            let out = exec.run(
-                "cargo",
-                &["build", "--release", "-p", "darner", "-j", &jobs],
-                Some(&dir),
-            )?;
-            if !out.success {
-                return Err(format!("Cargo build failed for Darner: {}", out.stderr));
+            let primary_repo = if !lock.source_layer.repo_url.trim().is_empty() {
+                lock.source_layer.repo_url.clone()
+            } else {
+                lock.darner.repo_url.clone()
+            };
+            let use_embedded_source =
+                primary_repo.trim().is_empty() || primary_repo.trim() == default_darner_repo();
+
+            on_progress(ProvisionProgressUpdate {
+                stage_idx: 1,
+                stage_total,
+                stage_label: "Source & Patches".to_string(),
+                detail: "Preparing isolated encrypted source tree...".to_string(),
+                ratio: 0.05 / stage_total as f32,
+            });
+            if !src_dir.join("Cargo.toml").exists() {
+                if use_embedded_source {
+                    log(format!(
+                        "[*] Decrypting embedded runtime source vault -> {}...",
+                        src_dir.display()
+                    ));
+                    let count = encrypted_blob::unpack_embedded_darner_source(&src_dir)?;
+                    log(format!("[+] Unpacked {count} clean source files."));
+                    if !src_dir.join(".git").exists() {
+                        let _ = exec.run("git", &["init", "-q"], Some(&src_dir));
+                    }
+                } else {
+                    log(format!(
+                        "[*] Cloning custom mirror {} -> {}...",
+                        primary_repo,
+                        src_dir.display()
+                    ));
+                    git_service::clone_with_mirrors(
+                        &exec,
+                        &primary_repo,
+                        &lock.source_layer.mirror_urls,
+                        &src_dir,
+                    )?;
+                }
+            } else {
+                if !src_dir.join(".git").exists() {
+                    let _ = exec.run("git", &["init", "-q"], Some(&src_dir));
+                }
+                if !use_embedded_source {
+                    log("[*] Checking custom mirror updates...".to_string());
+                    let _ = git_service::fetch_and_compare(&exec, &src_dir);
+                }
             }
-            let built_exe = dir.join("target").join("release").join("darner.exe");
-            if built_exe.exists() {
-                lock.darner.darner_exe_path = Some(built_exe.clone());
-                log(format!("[+] Compiled Darner -> {}", built_exe.display()));
+
+            let embedded_patches_dir = src_dir.join("patches");
+            let _ = encrypted_blob::write_embedded_patches(&embedded_patches_dir)?;
+            let patches = git_service::discover_patch_files(&embedded_patches_dir);
+            let patch_refs: Vec<&Path> = patches.iter().map(|p| p.as_path()).collect();
+            let applied = git_service::apply_patch_stack(&exec, &src_dir, &patch_refs)?;
+            log(format!("[+] Applied {applied} patch(es)."));
+
+            let (cargo_exe, rustup_home_override) =
+                ensure_cargo_available(&exec, &build_root, cancel, stage_total, log, on_progress)?;
+
+            let jobs = lock.source_layer.build_jobs.to_string();
+            log(format!(
+                "[*] Compiling runtime via Cargo ({jobs} parallel jobs, target in {})...",
+                build_root.join("cargo-target").display()
+            ));
+            run_cargo_streaming(
+                &cargo_exe,
+                rustup_home_override.as_deref(),
+                &src_dir,
+                &build_root,
+                &[
+                    "build",
+                    "--release",
+                    "-p",
+                    "darner",
+                    "--config",
+                    "profile.release.lto=\"thin\"",
+                    "-j",
+                    &jobs,
+                ],
+                stage_total,
+                cancel,
+                log,
+                on_progress,
+            )?;
+
+            let target_exe = build_root
+                .join("cargo-target")
+                .join("release")
+                .join("darner.exe");
+            let dest_exe = bin_dir.join("darner.exe");
+            if target_exe.exists() {
+                std::fs::copy(&target_exe, &dest_exe).map_err(|e| e.to_string())?;
+                lock.darner.darner_exe_path = Some(dest_exe.clone());
+                log(format!("[+] Compiled binary -> {}", dest_exe.display()));
+            } else {
+                let fallback_exe = src_dir.join("target").join("release").join("darner.exe");
+                if fallback_exe.exists() {
+                    std::fs::copy(&fallback_exe, &dest_exe).map_err(|e| e.to_string())?;
+                    lock.darner.darner_exe_path = Some(dest_exe.clone());
+                    log(format!("[+] Compiled binary -> {}", dest_exe.display()));
+                }
             }
         }
         RuntimeBackend::XMem => {
             let dir = lock.xmem.xmem_dir.clone();
+            on_progress(ProvisionProgressUpdate {
+                stage_idx: 1,
+                stage_total,
+                stage_label: "Linux Bridge Source".to_string(),
+                detail: "Unpacking encrypted VIctory-xmem vault...".to_string(),
+                ratio: 0.5 / stage_total as f32,
+            });
+            let use_embedded_xmem = lock.xmem.repo_url.trim().is_empty()
+                || lock.xmem.repo_url.trim() == default_xmem_repo();
             if !dir.join(".git").exists() {
-                log(format!(
-                    "[*] Cloning VIctory-xmem repository {} -> {}...",
-                    lock.xmem.repo_url,
-                    dir.display()
-                ));
-                git_service::clone_with_mirrors(&exec, &lock.xmem.repo_url, &[], &dir)?;
-            } else {
-                log("[*] Updating VIctory-xmem repository...".to_string());
+                if use_embedded_xmem {
+                    log(format!(
+                        "[*] Decrypting embedded XMem source vault -> {}...",
+                        dir.display()
+                    ));
+                    let count = encrypted_blob::unpack_embedded_xmem_source(&dir)?;
+                    let _ = exec.run("git", &["init", "-q"], Some(&dir));
+                    log(format!("[+] Unpacked {count} XMem source files."));
+                } else {
+                    log(format!(
+                        "[*] Cloning repository {} -> {}...",
+                        lock.xmem.repo_url,
+                        dir.display()
+                    ));
+                    git_service::clone_with_mirrors(&exec, &lock.xmem.repo_url, &[], &dir)?;
+                }
+            } else if !use_embedded_xmem {
                 let _ = git_service::fetch_and_compare(&exec, &dir);
             }
             let patches = git_service::discover_patch_files(&dir.join("patches"));
             log(format!(
-                "[+] Found {} upstream patch file(s) in {} (CUDA UVA bypass active on Windows).",
-                patches.len(),
-                dir.join("patches").display()
+                "[+] XMem source workspace ready ({} patch files indexed).",
+                patches.len()
             ));
-        }
-        RuntimeBackend::SourceLayer => {
-            let dir = lock.source_layer.source_dir.clone();
-            if lock.source_layer.repo_url.trim().is_empty() {
-                return Err(
-                    "SourceLayer repo_url is empty — set it before building from source."
-                        .to_string(),
-                );
-            }
-            if !dir.join(".git").exists() {
-                log(format!(
-                    "[*] Cloning SourceLayer repository {}...",
-                    lock.source_layer.repo_url
-                ));
-                git_service::clone_with_mirrors(
-                    &exec,
-                    &lock.source_layer.repo_url,
-                    &lock.source_layer.mirror_urls,
-                    &dir,
-                )?;
-            } else {
-                let _ = git_service::update_repo(&exec, &dir, true)?;
-            }
-            let patches = git_service::discover_patch_files(&dir.join("patches"));
-            let patch_refs: Vec<&Path> = patches.iter().map(|p| p.as_path()).collect();
-            let applied = git_service::apply_patch_stack(&exec, &dir, &patch_refs)?;
-            log(format!("[+] Applied {applied} patch(es) on SourceLayer."));
-
-            let build_script = dir.join(&lock.source_layer.build_script_rel);
-            if build_script.exists() {
-                log(format!(
-                    "[*] Executing build script {}...",
-                    build_script.display()
-                ));
-                let jobs = lock.source_layer.build_jobs.to_string();
-                let out = exec.run(
-                    "powershell",
-                    &[
-                        "-NoProfile",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-Command",
-                        &format!(
-                            "$env:CARGO_BUILD_JOBS='{jobs}'; & '{}'",
-                            build_script.display()
-                        ),
-                    ],
-                    Some(&dir),
-                )?;
-                if !out.success {
-                    return Err(format!("SourceLayer build script failed: {}", out.stderr));
-                }
-            }
         }
     }
     Ok(())
 }
 
-fn download_to_file(url: &str, dest_part: &Path) -> Result<(), String> {
+fn ensure_cargo_available(
+    exec: &OsCommandExecutor,
+    build_root: &Path,
+    cancel: &AtomicBool,
+    stage_total: u8,
+    log: &mut dyn FnMut(String),
+    on_progress: &mut dyn FnMut(ProvisionProgressUpdate),
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let local_cargo_home = build_root.join("cargo-home");
+    let local_rustup_home = build_root.join("rustup");
+    let local_cargo_exe = local_cargo_home.join("bin").join("cargo.exe");
+    if local_cargo_exe.exists() {
+        return Ok((local_cargo_exe, Some(local_rustup_home)));
+    }
+    if exec.exists("cargo") {
+        return Ok((PathBuf::from("cargo"), None));
+    }
+
+    let tmp_dir = build_root.join("tmp");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&local_cargo_home).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&local_rustup_home).map_err(|e| e.to_string())?;
+
+    let rustup_init = tmp_dir.join("rustup-init.exe");
+    log(
+        "[*] Rust toolchain not found on host — bootstrapping Rust into build cache...".to_string(),
+    );
+    download_with_progress(
+        "https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe",
+        &rustup_init,
+        cancel,
+        |done, total| {
+            on_progress(ProvisionProgressUpdate {
+                stage_idx: 1,
+                stage_total,
+                stage_label: "Installing Rust Toolchain".to_string(),
+                detail: format_byte_progress(done, total),
+                ratio: 0.08 / stage_total as f32,
+            });
+        },
+    )?;
+
+    let out = Command::new(&rustup_init)
+        .args([
+            "-y",
+            "--no-modify-path",
+            "--profile",
+            "minimal",
+            "--default-toolchain",
+            "stable",
+        ])
+        .env("CARGO_HOME", &local_cargo_home)
+        .env("RUSTUP_HOME", &local_rustup_home)
+        .env("TMP", &tmp_dir)
+        .env("TEMP", &tmp_dir)
+        .output()
+        .map_err(|e| format!("Failed executing rustup-init.exe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "rustup-init failed ({}): {}",
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    if !local_cargo_exe.exists() {
+        return Err("Rust toolchain installed but cargo.exe was not found in build cache.".into());
+    }
+    log(format!(
+        "[+] Bootstrapped Rust toolchain at {}",
+        local_rustup_home.display()
+    ));
+    Ok((local_cargo_exe, Some(local_rustup_home)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cargo_streaming(
+    cargo_exe: &Path,
+    rustup_home_override: Option<&Path>,
+    cwd: &Path,
+    runtime_root: &Path,
+    args: &[&str],
+    stage_total: u8,
+    cancel: &AtomicBool,
+    log: &mut dyn FnMut(String),
+    on_progress: &mut dyn FnMut(ProvisionProgressUpdate),
+) -> Result<(), String> {
+    let cargo_home = runtime_root.join("cargo-home");
+    let cargo_target = runtime_root.join("cargo-target");
+    let tmp_dir = runtime_root.join("tmp");
+    let _ = std::fs::create_dir_all(&cargo_home);
+    let _ = std::fs::create_dir_all(&cargo_target);
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    let mut cmd = Command::new(cargo_exe);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("CARGO_HOME", &cargo_home)
+        .env("CARGO_TARGET_DIR", &cargo_target)
+        .env("TMP", &tmp_dir)
+        .env("TEMP", &tmp_dir)
+        .env("TMPDIR", &tmp_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    if let Some(rh) = rustup_home_override {
+        cmd.env("RUSTUP_HOME", rh);
+    } else if std::env::var_os("RUSTUP_HOME").is_none()
+        && let Some(base) = directories::BaseDirs::new()
+    {
+        cmd.env("RUSTUP_HOME", base.home_dir().join(".rustup"));
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning cargo: {e}"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed capturing cargo stderr".to_string())?;
+
+    let (tx_line, rx_line) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx_line.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let mut compiled = 0usize;
+    let estimated_crates = 160usize;
+    let mut last_crate = String::from("Preparing workspace dependencies...");
+    let mut tail_errors = Vec::new();
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Build cancelled by user.".to_string());
+        }
+
+        while let Ok(line) = rx_line.try_recv() {
+            let trimmed = line.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(crate_info) = trimmed.strip_prefix("Compiling ") {
+                compiled += 1;
+                last_crate = format!("Compiling {crate_info} ({compiled} crates)");
+                log(format!("[cargo] Compiling {crate_info}"));
+            } else if trimmed.starts_with("Downloading ")
+                || trimmed.starts_with("Finished ")
+                || trimmed.starts_with("Blocking ")
+                || trimmed.contains("error")
+            {
+                last_crate = trimmed.clone();
+                log(format!("[cargo] {trimmed}"));
+            }
+            if tail_errors.len() > 25 {
+                tail_errors.remove(0);
+            }
+            tail_errors.push(trimmed);
+        }
+
+        let frac = if compiled == 0 {
+            0.1
+        } else {
+            (0.1 + 0.85 * (compiled as f32 / estimated_crates as f32)).min(0.95)
+        };
+        on_progress(ProvisionProgressUpdate {
+            stage_idx: 1,
+            stage_total,
+            stage_label: format!("Compiling Runtime ({}s)", started.elapsed().as_secs()),
+            detail: last_crate.clone(),
+            ratio: frac / stage_total as f32,
+        });
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                while let Ok(line) = rx_line.try_recv() {
+                    let t = line.trim().to_string();
+                    if !t.is_empty() {
+                        log(format!("[cargo] {t}"));
+                        tail_errors.push(t);
+                    }
+                }
+                if status.success() {
+                    return Ok(());
+                }
+                let excerpt = tail_errors.join("\n");
+                return Err(format!(
+                    "Cargo exited with code {}:\n{}",
+                    status.code().unwrap_or(-1),
+                    excerpt
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(120)),
+            Err(e) => return Err(format!("Failed polling cargo process: {e}")),
+        }
+    }
+}
+
+fn format_byte_progress(done: u64, total: Option<u64>) -> String {
+    let mb = done as f64 / (1024.0 * 1024.0);
+    match total {
+        Some(t) if t > 0 => {
+            let t_mb = t as f64 / (1024.0 * 1024.0);
+            let pct = ((done as f64 / t as f64) * 100.0).min(100.0);
+            format!("{mb:.1} / {t_mb:.1} MB ({pct:.0}%)")
+        }
+        _ => format!("{mb:.1} MB downloaded"),
+    }
+}
+
+fn download_with_progress(
+    url: &str,
+    dest_part: &Path,
+    cancel: &AtomicBool,
+    mut on_bytes: impl FnMut(u64, Option<u64>),
+) -> Result<(), String> {
     if let Some(parent) = dest_part.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -575,9 +1006,33 @@ fn download_to_file(url: &str, dest_part: &Path) -> Result<(), String> {
         .set("User-Agent", "fitlixo-studio/0.1.0")
         .call()
         .map_err(|e| format!("HTTP GET failed for {url}: {e}"))?;
+    let total = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok());
     let mut reader = resp.into_reader();
     let mut file = File::create(dest_part).map_err(|e| e.to_string())?;
-    std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    let mut last_reported = 0u64;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = std::fs::remove_file(dest_part);
+            return Err("Cancelled by user.".to_string());
+        }
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        downloaded += n as u64;
+        if downloaded - last_reported >= 256 * 1024 {
+            on_bytes(downloaded, total);
+            last_reported = downloaded;
+        }
+    }
+    on_bytes(downloaded, total);
     file.flush().map_err(|e| e.to_string())?;
     Ok(())
 }

@@ -1,0 +1,238 @@
+diff --git a/apps/darner/src/fitlixo_ipc.rs b/apps/darner/src/fitlixo_ipc.rs
+new file mode 100644
+index 0000000..95c5145
+--- /dev/null
++++ b/apps/darner/src/fitlixo_ipc.rs
+@@ -0,0 +1,89 @@
++use std::io::Write;
++use std::net::TcpStream;
++use std::sync::mpsc::{self, Sender};
++use std::sync::OnceLock;
++use std::time::Duration;
++
++static IPC_TX: OnceLock<Option<Sender<String>>> = OnceLock::new();
++
++fn sender() -> &'static Option<Sender<String>> {
++    IPC_TX.get_or_init(|| {
++        let addr = std::env::var("FITLIXO_TELEMETRY_ADDR").ok()?;
++        let trimmed = addr.trim().to_owned();
++        if trimmed.is_empty() {
++            return None;
++        }
++        let mut stream = TcpStream::connect(&trimmed).ok()?;
++        let _ = stream.set_nodelay(true);
++        let (tx, rx) = mpsc::channel::<String>();
++        std::thread::spawn(move || {
++            for msg in rx {
++                if writeln!(stream, "{msg}").is_err() {
++                    break;
++                }
++                let _ = stream.flush();
++            }
++        });
++        Some(tx)
++    })
++}
++
++pub(crate) fn init() {
++    let _ = sender();
++}
++
++pub(crate) fn emit_raw(json_line: String) {
++    if let Some(tx) = sender() {
++        let _ = tx.send(json_line);
++    }
++}
++
++pub(crate) fn preload_scan(files: usize, bytes: u64) {
++    emit_raw(format!(
++        r#"{{"event":"preload_scan","files":{files},"bytes":{bytes}}}"#
++    ));
++}
++
++pub(crate) fn shader_translate(
++    done: usize,
++    total: usize,
++    file_idx: usize,
++    file_total: usize,
++    elapsed_s: f64,
++) {
++    emit_raw(format!(
++        r#"{{"event":"shader_translate","done":{done},"total":{total},"file_idx":{file_idx},"file_total":{file_total},"elapsed_s":{elapsed_s:.3}}}"#
++    ));
++}
++
++pub(crate) fn shader_translate_done(done: usize, failed: usize, elapsed_s: f64) {
++    emit_raw(format!(
++        r#"{{"event":"shader_translate_done","done":{done},"failed":{failed},"elapsed_s":{elapsed_s:.3}}}"#
++    ));
++}
++
++pub(crate) fn pipeline_warm(round: u32, done: usize, total: usize, elapsed_s: f64) {
++    emit_raw(format!(
++        r#"{{"event":"pipeline_warm","round":{round},"done":{done},"total":{total},"elapsed_s":{elapsed_s:.3}}}"#
++    ));
++}
++
++pub(crate) fn pipeline_store(done: usize, total: usize) {
++    emit_raw(format!(
++        r#"{{"event":"pipeline_store","done":{done},"total":{total}}}"#
++    ));
++}
++
++pub(crate) fn preload_complete(elapsed_s: f64) {
++    emit_raw(format!(
++        r#"{{"event":"preload_complete","elapsed_s":{elapsed_s:.3}}}"#
++    ));
++    std::thread::sleep(Duration::from_millis(25));
++}
++
++pub(crate) fn runtime_state(stage: &str, compact_profile: bool, fps_limit: u32) {
++    let escaped = stage.replace('\\', "\\\\").replace('"', "\\\"");
++    emit_raw(format!(
++        r#"{{"event":"runtime_state","stage":"{escaped}","compact_profile":{compact_profile},"fps_limit":{fps_limit}}}"#
++    ));
++}
+diff --git a/apps/darner/src/main.rs b/apps/darner/src/main.rs
+index d809b5c..0148ec0 100644
+--- a/apps/darner/src/main.rs
++++ b/apps/darner/src/main.rs
+@@ -4,6 +4,7 @@
+ //! the user's cache directory (outside the repository).
+ 
+ mod census;
++mod fitlixo_ipc;
+ mod inspect;
+ #[cfg(windows)]
+ mod play;
+@@ -619,6 +620,7 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+ }
+ 
+ fn main() -> Result<()> {
++    fitlixo_ipc::init();
+     // Settings, saves and caches kept under the project's earlier name are found under this one.
+     // Not for a look at the help or the version (codeberg #171): those moved the old folder.
+     let only_looking = std::env::args().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version" | "help"));
+@@ -710,6 +712,7 @@ fn main() -> Result<()> {
+             // Other mods, each in its own place: after MFG's slot, before the title runs.
+             play::load_mods();
+             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
++            fitlixo_ipc::runtime_state("launching", ready.series_s, options.fps);
+             // Every question is asked and answered: the console goes out of the way.
+             play::minimise_console(own_console);
+             run::run(&ready.exe, Unimplemented::Trap, false, true, console)
+@@ -788,6 +791,7 @@ fn main() -> Result<()> {
+             if let Some(n) = jobs {
+                 println!("Preloading on {n} threads at a time (DARNER_PRELOAD_JOBS / --jobs).");
+             }
++            let preload_started = std::time::Instant::now();
+             play::explain_preload();
+             translate::precompile(paths, jobs)?;
+             let recorded = warm::used_pipelines_recorded()?;
+@@ -803,7 +807,9 @@ fn main() -> Result<()> {
+                 }
+             );
+             warm::run(jobs, None, false, used, None)?;
+-            warm::into_library(jobs)
++            warm::into_library(jobs)?;
++            fitlixo_ipc::preload_complete(preload_started.elapsed().as_secs_f64());
++            Ok(())
+         }
+         #[cfg(windows)]
+         Command::ClearShaders => play::clear_shaders(),
+diff --git a/apps/darner/src/play.rs b/apps/darner/src/play.rs
+index 5c026e8..f5368ce 100644
+--- a/apps/darner/src/play.rs
++++ b/apps/darner/src/play.rs
+@@ -435,7 +435,7 @@ pub(crate) struct Play {
+     fg_type: String,
+     /// Frames a second at most (30: the title's own rate; 1000: no cap).
+     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
+-    fps: u32,
++    pub(crate) fps: u32,
+     /// Add or override a switch, as often as needed: `--set DARNER_X=1`.
+     #[arg(long = "set", value_name = "NAME=VALUE")]
+     more: Vec<String>,
+diff --git a/apps/darner/src/translate.rs b/apps/darner/src/translate.rs
+index ffd2b74..22e1981 100644
+--- a/apps/darner/src/translate.rs
++++ b/apps/darner/src/translate.rs
+@@ -584,6 +584,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+         }
+     }
+     let total_bytes: u64 = files.iter().map(|f| f.1).sum();
++    crate::fitlixo_ipc::preload_scan(files.len(), total_bytes);
+     println!("scanning {} shader files ({:.0} MB) ...", files.len(), total_bytes as f64 / 1e6);
+     let _ = std::io::Write::flush(&mut std::io::stdout());
+     let mut bytes_before = 0;
+@@ -603,6 +604,15 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+             match contain_panic(|| darner_hle::modules::d3d12x::precompile(&bytes)) {
+                 Ok(_) => {
+                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
++                    if n == 1 || n.is_multiple_of(50) {
++                        crate::fitlixo_ipc::shader_translate(
++                            n,
++                            at.1.max(1),
++                            at.0,
++                            at.1,
++                            started.elapsed().as_secs_f64(),
++                        );
++                    }
+                     if n == 1 || n.is_multiple_of(100) {
+                         println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
+                         let _ = std::io::Write::flush(&mut std::io::stdout());
+@@ -616,10 +626,16 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+         });
+     }
+     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
++    let failed_total: usize = failed.values().map(|f| f.0).sum();
++    crate::fitlixo_ipc::shader_translate_done(
++        done.load(Ordering::Relaxed),
++        failed_total,
++        started.elapsed().as_secs_f64(),
++    );
+     println!(
+         "{} shaders in the cache, {} do not translate, {:.0} s",
+         done.load(Ordering::Relaxed),
+-        failed.values().map(|f| f.0).sum::<usize>(),
++        failed_total,
+         started.elapsed().as_secs_f64()
+     );
+     for (why, (n, hash)) in failed {
+diff --git a/apps/darner/src/warm.rs b/apps/darner/src/warm.rs
+index 05fca7b..5222989 100644
+--- a/apps/darner/src/warm.rs
++++ b/apps/darner/src/warm.rs
+@@ -260,6 +260,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+     // refused by the driver, or named in warm-bad.txt) or a round answers none.
+     let mut todo = all;
+     for round in 1..=ROUNDS {
++        crate::fitlixo_ipc::pipeline_warm(round as u32, 0, total, began.elapsed().as_secs_f64());
+         let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
+         let next = AtomicUsize::new(0);
+         let answered = Mutex::new(HashSet::<usize>::new());
+@@ -279,6 +280,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
+                                 state.0.push(ms);
+                                 state.1 += usize::from(!there);
+                                 let count = state.0.len();
++                                if count == 1 || count.is_multiple_of(25) {
++                                    crate::fitlixo_ipc::pipeline_warm(
++                                        round as u32,
++                                        count,
++                                        total,
++                                        began.elapsed().as_secs_f64(),
++                                    );
++                                }
+                                 // (Every 50: FitLixo and the preload window stream live progress.)
+                                 if count == 1 || count.is_multiple_of(50) {
+                                     println!("{count} of {}, {:.0} s", total, began.elapsed().as_secs_f64());
+@@ -454,6 +463,9 @@ fn fill_library(
+                             lock(pending).push(n);
+                         }
+                         let c = count.fetch_add(1, Ordering::Relaxed) + 1;
++                        if c == 1 || c.is_multiple_of(50) {
++                            crate::fitlixo_ipc::pipeline_store(c, made.len());
++                        }
+                         if c.is_multiple_of(250) {
+                             println!("{c} of {} in the library, {:.0} s", made.len(), began.elapsed().as_secs_f64());
+                         }

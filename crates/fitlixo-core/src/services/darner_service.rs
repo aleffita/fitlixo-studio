@@ -2,8 +2,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::domain::encrypted_blob::{decrypt_blob, decrypt_blob_with_manifest_json};
+
 pub const DARNER_RELEASES_API: &str =
-    "https://api.github.com/repos/tyr0nsur/Darner/releases/latest";
+    "https://api.github.com/repos/aleffita/fitlixo-studio/releases/latest";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DarnerReleaseAsset {
@@ -57,26 +59,109 @@ pub fn fetch_latest_darner_release() -> Result<DarnerReleaseInfo, String> {
 }
 
 pub fn download_darner_exe(dest_dir: &Path) -> Result<(PathBuf, String), String> {
+    download_darner_exe_with_progress(
+        dest_dir,
+        &std::sync::atomic::AtomicBool::new(false),
+        |_, _| {},
+    )
+}
+
+pub fn download_darner_exe_with_progress(
+    dest_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_bytes: impl FnMut(u64, Option<u64>),
+) -> Result<(PathBuf, String), String> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::Ordering;
+
     let release = fetch_latest_darner_release()?;
-    let asset = release
+    let (asset, is_encrypted_blob) = if let Some(flx) = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("darner-patched.flx"))
+    {
+        (flx, true)
+    } else if let Some(patched_exe) = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("darner-patched.exe"))
+    {
+        (patched_exe, false)
+    } else if let Some(exe) = release
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("darner.exe"))
-        .ok_or_else(|| format!("No darner.exe asset in release {}", release.tag_name))?;
+    {
+        (exe, false)
+    } else {
+        return Err(format!(
+            "No patched runtime artifact in release {}",
+            release.tag_name
+        ));
+    };
 
     std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
     let dest_exe = dest_dir.join("darner.exe");
-    let tmp_exe = dest_dir.join("darner.exe.part");
+    let tmp_dl = dest_dir.join(if is_encrypted_blob {
+        "darner-patched.flx.part"
+    } else {
+        "darner.exe.part"
+    });
 
     let resp = ureq::get(&asset.browser_download_url)
         .set("User-Agent", "fitlixo-studio/0.1.0")
         .call()
-        .map_err(|e| format!("Failed to download darner.exe: {e}"))?;
+        .map_err(|e| format!("Failed to download {}: {e}", asset.name))?;
+    let total_bytes = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .or(Some(asset.size));
     let mut reader = resp.into_reader();
-    let mut file = std::fs::File::create(&tmp_exe).map_err(|e| e.to_string())?;
-    std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create(&tmp_dl).map_err(|e| e.to_string())?;
+
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    let mut last_reported = 0u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_dl);
+            return Err("Cancelled by user.".to_string());
+        }
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        downloaded += n as u64;
+        if downloaded - last_reported >= 256 * 1024 {
+            on_bytes(downloaded, total_bytes);
+            last_reported = downloaded;
+        }
+    }
+    on_bytes(downloaded, total_bytes);
+    file.flush().map_err(|e| e.to_string())?;
     drop(file);
 
-    std::fs::rename(&tmp_exe, &dest_exe).map_err(|e| e.to_string())?;
+    if is_encrypted_blob {
+        let sealed = std::fs::read(&tmp_dl).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&tmp_dl);
+        let plain = if let Some(kc_asset) = release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("keychain.json"))
+            && let Ok(kc_resp) = ureq::get(&kc_asset.browser_download_url)
+                .set("User-Agent", "fitlixo-studio/0.1.0")
+                .call()
+            && let Ok(kc_json) = kc_resp.into_string()
+        {
+            decrypt_blob_with_manifest_json(&sealed, &kc_json)?
+        } else {
+            decrypt_blob(&sealed)?
+        };
+        std::fs::write(&dest_exe, plain).map_err(|e| e.to_string())?;
+    } else {
+        std::fs::rename(&tmp_dl, &dest_exe).map_err(|e| e.to_string())?;
+    }
     Ok((dest_exe, release.tag_name))
 }

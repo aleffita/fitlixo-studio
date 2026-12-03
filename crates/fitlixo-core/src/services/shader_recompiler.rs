@@ -3,11 +3,13 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::domain::f1_settings::F1Settings;
 use crate::domain::lockfile::FitLixoLockfile;
 use crate::domain::math_accel::{EngramFingerprint, LyapunovMemoryController, PrepManifest, Robdd};
+use crate::services::ipc_telemetry::{DarnerIpcEvent, TelemetryServer};
 
 const ENGRAM_INDEX_MAGIC: &[u8; 8] = b"FLXVLT01";
 
@@ -183,7 +185,7 @@ pub fn run_fast_shader_recompilation(
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     on_progress(ShaderProgressUpdate {
-        phase: "Shader cache & fast-boot preparation complete.".to_string(),
+        phase: "[1/2] Package container index complete.".to_string(),
         done: total,
         total,
         elapsed_ms,
@@ -205,13 +207,14 @@ pub fn run_fast_shader_recompilation(
 }
 
 /// Runs `darner.exe preload <pkg_dir> --used --jobs <workers>` headlessly with piped stdout,
-/// streaming parsed step counts directly into FitLixo Studio's progress bar without
-/// opening Darner's own GDI window.
+/// streaming parsed step counts and live heartbeat logs directly into FitLixo Studio without
+/// blocking silently or wiping incremental caches across updates.
 pub fn run_darner_headless_preload(
     darner_exe: &Path,
     package_dir: &Path,
     workers: u32,
     darner_home: Option<&Path>,
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(ShaderProgressUpdate),
     mut on_log: impl FnMut(String),
 ) -> Result<(), String> {
@@ -232,47 +235,278 @@ pub fn run_darner_headless_preload(
     let jobs_str = workers.max(1).to_string();
     let pkg_str = package_dir.display().to_string();
 
+    on_progress(ShaderProgressUpdate {
+        phase: "[2/2] Starting shader translation & pipeline warmup...".to_string(),
+        done: 0,
+        total: 100,
+        elapsed_ms: 0,
+        vault_entries: 0,
+        dxbc_containers_found: 0,
+    });
+    on_log(format!(
+        "[darner] Launching preload: {} preload \"{}\" --used --jobs {} (DARNER_KEEP_OLD_SHADERS=1)",
+        darner_exe.display(),
+        pkg_str,
+        jobs_str
+    ));
+
+    let telemetry = TelemetryServer::bind().ok();
+
     let mut cmd = Command::new(darner_exe);
     cmd.args(["preload", &pkg_str, "--used", "--jobs", &jobs_str])
+        .env("DARNER_KEEP_OLD_SHADERS", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(ref srv) = telemetry {
+        let addr = srv.addr_string();
+        cmd.env("FITLIXO_TELEMETRY_ADDR", &addr);
+        on_log(format!("[ipc] Telemetry hook bound at {addr}"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
     if let Some(home) = darner_home {
-        cmd.env("DARNER_HOME", home);
+        let tmp_dir = home.parent().unwrap_or(home).join("tmp");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        cmd.env("DARNER_HOME", home)
+            .env(
+                "DARNER_STREAMLINE_DIR",
+                home.join("nvidia-sdk")
+                    .join("Streamline")
+                    .join("bin")
+                    .join("x64"),
+            )
+            .env("DARNER_FIDELITYFX_DIR", home.join("fidelityfx"))
+            .env("TMP", &tmp_dir)
+            .env("TEMP", &tmp_dir);
     }
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed spawning Darner preload: {e}"))?;
+    let pid = child.id();
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| "Failed capturing Darner preload stdout".to_string())?;
-    let reader = BufReader::new(stdout);
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed capturing Darner preload stderr".to_string())?;
 
-    for line in reader.lines().map_while(Result::ok) {
-        on_log(format!("[darner] {line}"));
-        if let Some((phase, done, total)) = parse_darner_preload_line(&line) {
-            on_progress(ShaderProgressUpdate {
-                phase,
-                done,
-                total: total.max(1),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                vault_entries: 0,
-                dxbc_containers_found: 0,
-            });
+    let (tx_line, rx_line) = std::sync::mpsc::channel::<(bool, String)>();
+    let tx_err = tx_line.clone();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx_line.send((false, line)).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx_err.send((true, line)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut tail_err = Vec::new();
+    let mut current_phase = "[2/2] Scanning shader containers & pipeline book...".to_string();
+    let mut current_done = 0usize;
+    let mut current_total = 100usize;
+    let mut ipc_active = false;
+    let mut last_tick = Instant::now();
+    let mut last_heartbeat_log = Instant::now();
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            kill_process_tree(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            on_log("[!] Shader preparation cancelled by user — process terminated.".to_string());
+            return Err("Shader preparation cancelled by user.".to_string());
+        }
+
+        if let Some(ref srv) = telemetry {
+            while let Some(ev) = srv.try_recv() {
+                ipc_active = true;
+                match ev {
+                    DarnerIpcEvent::PreloadScan { files, bytes } => {
+                        current_phase = format!(
+                            "[2/2] Scanning {} shader files ({:.0} MB)...",
+                            files,
+                            bytes as f64 / 1e6
+                        );
+                        current_done = 0;
+                        current_total = files.max(1);
+                        on_log(format!(
+                            "[ipc] Scan started: {} files ({:.0} MB)",
+                            files,
+                            bytes as f64 / 1e6
+                        ));
+                    }
+                    DarnerIpcEvent::ShaderTranslate {
+                        done,
+                        file_idx,
+                        file_total,
+                        ..
+                    } => {
+                        current_phase = format!(
+                            "[2/2] Translating shaders ({done} compiled, file {file_idx}/{file_total})..."
+                        );
+                        current_done = file_idx;
+                        current_total = file_total.max(1);
+                    }
+                    DarnerIpcEvent::ShaderTranslateDone {
+                        done,
+                        failed,
+                        elapsed_s,
+                    } => {
+                        current_phase = format!(
+                            "[2/2] Translated {done} shaders ({failed} skipped) in {elapsed_s:.1}s"
+                        );
+                        on_log(format!(
+                            "[ipc] Shader translation finished: {done} compiled, {failed} skipped ({elapsed_s:.1}s)"
+                        ));
+                    }
+                    DarnerIpcEvent::PipelineWarm {
+                        round,
+                        done,
+                        total,
+                        elapsed_s,
+                    } => {
+                        current_phase = format!(
+                            "[2/2] Warming host pipelines (round {round}, {elapsed_s:.0}s)..."
+                        );
+                        current_done = done;
+                        current_total = total.max(1);
+                    }
+                    DarnerIpcEvent::PipelineStore { done, total } => {
+                        current_phase = "[2/2] Writing shared host pipeline library...".to_string();
+                        current_done = done;
+                        current_total = total.max(1);
+                    }
+                    DarnerIpcEvent::PreloadComplete { elapsed_s } => {
+                        current_phase =
+                            format!("Shader cache & pipeline preload complete ({elapsed_s:.1}s)");
+                        current_done = current_total.max(1);
+                        on_log(format!("[ipc] Preload complete in {elapsed_s:.1}s"));
+                    }
+                    DarnerIpcEvent::RuntimeState { stage, .. } => {
+                        on_log(format!("[ipc] Runtime state: {stage}"));
+                    }
+                }
+                on_progress(ShaderProgressUpdate {
+                    phase: current_phase.clone(),
+                    done: current_done,
+                    total: current_total,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    vault_entries: 0,
+                    dxbc_containers_found: 0,
+                });
+            }
+        }
+
+        match rx_line.recv_timeout(Duration::from_millis(250)) {
+            Ok((is_err, line)) => {
+                if is_err {
+                    on_log(format!("[darner err] {line}"));
+                    if tail_err.len() > 16 {
+                        tail_err.remove(0);
+                    }
+                    tail_err.push(line);
+                } else {
+                    on_log(format!("[darner] {line}"));
+                    if !ipc_active
+                        && let Some((phase, done, total)) = parse_darner_preload_line(&line)
+                    {
+                        current_phase = phase;
+                        current_done = done;
+                        current_total = total.max(1);
+                        on_progress(ShaderProgressUpdate {
+                            phase: current_phase.clone(),
+                            done: current_done,
+                            total: current_total,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            vault_entries: 0,
+                            dxbc_containers_found: 0,
+                        });
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if last_tick.elapsed() >= Duration::from_secs(1) {
+                    last_tick = Instant::now();
+                    on_progress(ShaderProgressUpdate {
+                        phase: current_phase.clone(),
+                        done: current_done,
+                        total: current_total,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        vault_entries: 0,
+                        dxbc_containers_found: 0,
+                    });
+                }
+                if last_heartbeat_log.elapsed() >= Duration::from_secs(5) {
+                    last_heartbeat_log = Instant::now();
+                    on_log(format!(
+                        "[darner] Active ({}s): {} ({}/{})",
+                        started.elapsed().as_secs(),
+                        current_phase,
+                        current_done,
+                        current_total
+                    ));
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
     let status = child
         .wait()
         .map_err(|e| format!("Failed waiting for Darner preload: {e}"))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Shader preparation cancelled by user.".to_string());
+    }
     if !status.success() {
+        let detail = if tail_err.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", tail_err.join(" | "))
+        };
         return Err(format!(
-            "Darner headless preload exited with code {}",
-            status.code().unwrap_or(-1)
+            "Darner headless preload exited with code {}{}",
+            status.code().unwrap_or(-1),
+            detail
         ));
     }
+
+    on_progress(ShaderProgressUpdate {
+        phase: "Shader cache & pipeline preparation complete.".to_string(),
+        done: current_total.max(1),
+        total: current_total.max(1),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        vault_entries: 0,
+        dxbc_containers_found: 0,
+    });
     Ok(())
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(0x08000000)
+            .output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
 }
 
 pub fn parse_darner_preload_line(line: &str) -> Option<(String, usize, usize)> {
@@ -288,7 +522,7 @@ pub fn parse_darner_preload_line(line: &str) -> Option<(String, usize, usize)> {
         && let Some((done, total)) = parse_pair(rest)
     {
         return Some((
-            "Darner: Translating shader corpus...".to_string(),
+            "[2/2] Translating shader corpus...".to_string(),
             done,
             total,
         ));
@@ -296,22 +530,14 @@ pub fn parse_darner_preload_line(line: &str) -> Option<(String, usize, usize)> {
     if line.contains(" in the library")
         && let Some((done, total)) = parse_pair(line)
     {
-        return Some((
-            "Darner: Storing pipeline library...".to_string(),
-            done,
-            total,
-        ));
+        return Some(("[2/2] Storing pipeline library...".to_string(), done, total));
     }
     if line
         .split_once(" of ")
         .is_some_and(|(a, _)| a.trim().bytes().all(|b| b.is_ascii_digit()))
         && let Some((done, total)) = parse_pair(line)
     {
-        return Some((
-            "Darner: Compiling host pipelines...".to_string(),
-            done,
-            total,
-        ));
+        return Some(("[2/2] Compiling host pipelines...".to_string(), done, total));
     }
     None
 }

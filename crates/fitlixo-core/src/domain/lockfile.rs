@@ -109,7 +109,7 @@ impl Default for SourceLayerConfig {
             .map(|n| n.get().saturating_sub(4).clamp(2, 16) as u32)
             .unwrap_or(8);
         Self {
-            repo_url: String::new(),
+            repo_url: default_darner_repo().to_string(),
             mirror_urls: Vec::new(),
             source_dir: base_projects.join("runtime-source"),
             build_script_rel: "scripts/build-nvidia.ps1".to_string(),
@@ -156,6 +156,12 @@ impl Default for TrustState {
     }
 }
 
+fn default_build_cache_dir() -> PathBuf {
+    directories::BaseDirs::new()
+        .map(|b| b.home_dir().join("projects").join("fitlixo-build"))
+        .unwrap_or_else(|| PathBuf::from("fitlixo-build"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FitLixoLockfile {
     pub schema_version: u32,
@@ -165,6 +171,10 @@ pub struct FitLixoLockfile {
     pub active_runtime: RuntimeBackend,
     pub package_dir: Option<PathBuf>,
     pub package_exe_name: String,
+    #[serde(default)]
+    pub cache_root: Option<PathBuf>,
+    #[serde(default = "default_build_cache_dir")]
+    pub build_cache_dir: PathBuf,
     pub data_dir: PathBuf,
     pub active_profile: String,
     pub profiles: BTreeMap<String, LaunchProfile>,
@@ -205,6 +215,8 @@ impl FitLixoLockfile {
             active_runtime: RuntimeBackend::Darner,
             package_dir: None,
             package_exe_name: String::new(),
+            cache_root: None,
+            build_cache_dir: base_projects.join("fitlixo-build"),
             data_dir: base_projects.join("fitlixo-data"),
             active_profile: sv(sid::PROF_KEY_HIGH_REC).to_string(),
             profiles: LaunchProfile::default_presets(),
@@ -236,6 +248,39 @@ impl FitLixoLockfile {
         std::fs::write(&tmp_path, json)?;
         std::fs::rename(&tmp_path, path)?;
         Ok(())
+    }
+
+    pub fn runtime_root(&self) -> PathBuf {
+        if let Some(cache) = &self.cache_root {
+            return cache.clone();
+        }
+        if let Some(pkg) = &self.package_dir {
+            return pkg.join("fitlixo-cache");
+        }
+        self.build_cache_dir.clone()
+    }
+
+    /// Re-anchors every runtime binary, SDK, shader cache, save vault, source checkout,
+    /// and Cargo build/temp directory inside `cache_root` (kept cleanly separated from `.git`
+    /// checkouts so Darner's asset-policy check never triggers).
+    pub fn bind_cache_root(&mut self, cache_root: &Path) {
+        self.cache_root = Some(cache_root.to_path_buf());
+        self.darner.darner_dir = cache_root.join("bin");
+        self.darner.darner_exe_path = None;
+        self.darner.darner_home = Some(cache_root.join("home"));
+        self.xmem.xmem_dir = cache_root.join("victory-xmem");
+        self.source_layer.source_dir = cache_root.join("src-checkout");
+        self.data_dir = cache_root.join("data");
+        self.build_cache_dir = cache_root.join("build");
+    }
+
+    /// Sets the game directory and automatically initializes `<game_dir>/fitlixo-cache`
+    /// unless the user already selected an explicit custom cache root (e.g. a fast SSD).
+    pub fn bind_runtime_under_game_dir(&mut self, game_dir: &Path) {
+        self.package_dir = Some(game_dir.to_path_buf());
+        if self.cache_root.is_none() {
+            self.bind_cache_root(&game_dir.join("fitlixo-cache"));
+        }
     }
 
     pub fn active_profile_cfg(&self) -> LaunchProfile {
@@ -310,6 +355,28 @@ mod tests {
         let mut imported = FitLixoLockfile::new_default();
         assert!(imported.import_legacy_ini(&ini_path).unwrap());
         assert_eq!(imported.package_dir, Some(PathBuf::from(r"C:\Games\Pkg")));
+
+        let mut bound = FitLixoLockfile::new_default();
+        bound.bind_runtime_under_game_dir(Path::new(r"D:\Games\MyTitle"));
+        let expected_rt = PathBuf::from(r"D:\Games\MyTitle\fitlixo-cache");
+        assert_eq!(bound.runtime_root(), expected_rt);
+        assert_eq!(bound.darner.darner_dir, expected_rt.join("bin"));
+        assert_eq!(bound.darner.darner_home, Some(expected_rt.join("home")));
+        assert_eq!(bound.xmem.xmem_dir, expected_rt.join("victory-xmem"));
+        assert_eq!(
+            bound.source_layer.source_dir,
+            expected_rt.join("src-checkout")
+        );
+        assert_eq!(bound.data_dir, expected_rt.join("data"));
+        assert_eq!(bound.build_cache_dir, expected_rt.join("build"));
+
+        bound.bind_cache_root(Path::new(r"Z:\FastSsdCache"));
+        assert_eq!(bound.package_dir, Some(PathBuf::from(r"D:\Games\MyTitle")));
+        assert_eq!(bound.runtime_root(), PathBuf::from(r"Z:\FastSsdCache"));
+        assert_eq!(
+            bound.darner.darner_home,
+            Some(PathBuf::from(r"Z:\FastSsdCache\home"))
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

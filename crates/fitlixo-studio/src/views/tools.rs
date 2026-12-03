@@ -74,6 +74,13 @@ pub fn render_tools<T: 'static>(
                                 })),
                         )
                         .child(
+                            components::secondary_button("tool-cache-root", "Change Cache / Build Drive...")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    on_action(this, ToolsAction::PickFolder(FolderTarget::CacheRoot));
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
                             components::secondary_button("tool-data", "Change Vault / Saves Dir...")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     on_action(this, ToolsAction::PickFolder(FolderTarget::DataDir));

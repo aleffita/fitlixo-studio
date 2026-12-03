@@ -20,7 +20,7 @@ impl DlssMode {
             Self::Quality => sv(sid::DLSS_QUALITY),
             Self::Balanced => sv(sid::DLSS_BALANCED),
             Self::Performance => sv(sid::DLSS_PERF),
-            Self::Ultra => "ultra",
+            Self::Ultra => sv(sid::DLSS_ULTRA_PERF),
         }
     }
 }
@@ -217,26 +217,82 @@ impl LaunchProfile {
         pipeline_workers: Option<u32>,
         texture_room_percent: Option<u8>,
     ) -> (Vec<String>, BTreeMap<String, String>) {
-        let mut args = vec![
-            "play".to_string(),
-            package_exe.display().to_string(),
-            sv(sid::CLI_CONSOLE_FLAG).to_string(),
-            if self.high_profile {
-                sv(sid::CLI_CONSOLE_HIGH)
-            } else {
-                sv(sid::CLI_CONSOLE_COMPACT)
+        let mut args = vec!["play".to_string(), package_exe.display().to_string()];
+        if !self.high_profile {
+            args.push(format!("--{}", sv(sid::CLI_CONSOLE_COMPACT)));
+        }
+        let mut res_env: Option<(&'static str, &'static str)> = None;
+        match self.scaling_mode {
+            ScalingMode::Fixed(720) => {
+                if self.high_profile {
+                    args.push(format!("--{}", sv(sid::CLI_CONSOLE_COMPACT)));
+                }
+                res_env = Some(("DARNER_TARGET_RES", "720"));
             }
-            .to_string(),
-        ];
+            ScalingMode::Fixed(1440) => {
+                args.push("--res".to_string());
+                args.push("1440".to_string());
+            }
+            ScalingMode::Fixed(1080) => {
+                args.push("--res".to_string());
+                args.push("1080to1440".to_string());
+                res_env = Some(("DARNER_TARGET_RES", "1080"));
+            }
+            ScalingMode::Fixed(2160) => {
+                args.push("--res".to_string());
+                args.push("4k".to_string());
+            }
+            ScalingMode::Dlss(mode) => {
+                args.push("--dlss".to_string());
+                args.push(mode.as_cli_str().to_string());
+            }
+            ScalingMode::NoDlss => {
+                args.push("--dlss".to_string());
+                args.push(sv(sid::DLSS_OFF).to_string());
+            }
+            _ => {}
+        }
+        match self.frame_gen {
+            FrameGenMode::Dlss(mult) => {
+                args.push("--fg-type".to_string());
+                args.push("dlss".to_string());
+                args.push("--framegen".to_string());
+                args.push(mult.clamp(2, 6).to_string());
+            }
+            FrameGenMode::Fsr3 => {
+                args.push("--fg-type".to_string());
+                args.push("fsr".to_string());
+                args.push("--framegen".to_string());
+                args.push("2".to_string());
+            }
+            FrameGenMode::Off => {}
+        }
         if preload {
             args.push("--preload".to_string());
         }
         if self.fullscreen {
-            args.push("--fullscreen".to_string());
+            args.push("--set".to_string());
+            args.push("DARNER_FULLSCREEN=1".to_string());
         }
         let mut env = BTreeMap::new();
         if let Some(home) = darner_home {
             env.insert("DARNER_HOME".to_string(), home.display().to_string());
+            env.insert(
+                "DARNER_STREAMLINE_DIR".to_string(),
+                home.join("nvidia-sdk")
+                    .join("Streamline")
+                    .join("bin")
+                    .join("x64")
+                    .display()
+                    .to_string(),
+            );
+            env.insert(
+                "DARNER_FIDELITYFX_DIR".to_string(),
+                home.join("fidelityfx").display().to_string(),
+            );
+        }
+        if self.fullscreen {
+            env.insert("DARNER_FULLSCREEN".to_string(), "1".to_string());
         }
         if !prompts_mode.trim().is_empty() {
             env.insert(
@@ -249,6 +305,9 @@ impl LaunchProfile {
         }
         if let Some(room) = texture_room_percent {
             env.insert("DARNER_TEXTURE_ROOM_PERCENT".to_string(), room.to_string());
+        }
+        if let Some((k, v)) = res_env {
+            env.insert(k.to_string(), v.to_string());
         }
         if let Some(wait_ms) = self.shader_wait_ms {
             env.insert("DARNER_PIPELINE_WAIT_MS".to_string(), wait_ms.to_string());
@@ -280,5 +339,24 @@ mod tests {
 
         profile.scaling_mode = ScalingMode::Dlss(DlssMode::Quality);
         assert!(!profile.warnings().is_empty());
+
+        let compact = LaunchProfile::upscaled_tier();
+        let (dargs, denv) = compact.build_darner_args(
+            &PathBuf::from(r"D:\Pkg\title.exe"),
+            false,
+            Some(Path::new(r"Z:\Cache\home")),
+            "auto",
+            Some(6),
+            Some(82),
+        );
+        assert_eq!(dargs[0], "play");
+        assert!(
+            !dargs
+                .iter()
+                .any(|a| a == "--console" || a == "--fullscreen")
+        );
+        assert!(dargs.contains(&format!("--{}", sv(sid::CLI_CONSOLE_COMPACT))));
+        assert!(denv.contains_key("DARNER_STREAMLINE_DIR"));
+        assert!(denv.contains_key("DARNER_FIDELITYFX_DIR"));
     }
 }

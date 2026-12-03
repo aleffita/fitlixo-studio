@@ -33,6 +33,8 @@ pub fn neon_card() -> Div {
 
 pub fn pill(label: impl Into<SharedString>, color: Hsla) -> Div {
     div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px_2p5()
         .py_0p5()
         .rounded_full()
@@ -42,6 +44,17 @@ pub fn pill(label: impl Into<SharedString>, color: Hsla) -> Div {
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(color)
         .child(label.into())
+}
+
+pub fn compact_text(input: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    if chars.len() <= max_chars || max_chars < 12 {
+        return input.to_string();
+    }
+    let keep = (max_chars - 3) / 2;
+    let head: String = chars[..keep].iter().collect();
+    let tail: String = chars[chars.len() - keep..].iter().collect();
+    format!("{head}...{tail}")
 }
 
 pub fn primary_button(
@@ -101,6 +114,26 @@ pub fn danger_button(
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .cursor_pointer()
         .hover(|s| s.opacity(0.85))
+        .child(label.into())
+}
+
+pub fn disabled_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id.into())
+        .px_3()
+        .py_1p5()
+        .rounded_lg()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .text_color(theme::text_muted())
+        .opacity(0.55)
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_default()
         .child(label.into())
 }
 
@@ -200,6 +233,8 @@ pub fn switch_control<T: 'static>(
 
     div()
         .id(id.into())
+        .w_full()
+        .min_w_0()
         .p_2p5()
         .rounded_lg()
         .bg(theme::bg_surface())
@@ -217,6 +252,8 @@ pub fn switch_control<T: 'static>(
         }))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_0p5()
@@ -234,7 +271,7 @@ pub fn switch_control<T: 'static>(
                         .child(subtitle.into()),
                 ),
         )
-        .child(track)
+        .child(track.flex_shrink_0())
 }
 
 /// Selectable radio card with genuine circular radio indicator.
@@ -247,6 +284,7 @@ pub fn radio_card<T: 'static>(
     on_select: impl Fn(&mut T, &mut Context<T>) + Copy + 'static,
 ) -> gpui::Stateful<Div> {
     let radio_ring = div()
+        .flex_shrink_0()
         .w(px(16.0))
         .h(px(16.0))
         .rounded_full()
@@ -271,7 +309,8 @@ pub fn radio_card<T: 'static>(
 
     div()
         .id(id.into())
-        .flex_1()
+        .w_full()
+        .min_w_0()
         .p_3()
         .rounded_xl()
         .bg(if selected {
@@ -297,6 +336,8 @@ pub fn radio_card<T: 'static>(
         .child(radio_ring)
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_0p5()
@@ -508,15 +549,15 @@ pub fn step_pill(num: u8, label: &str, active: bool, done: bool) -> Div {
     let prefix = if done { "✓" } else { "•" };
 
     div()
-        .px_3()
-        .py_1()
+        .px_2p5()
+        .py_0p5()
         .rounded_full()
         .bg(bg)
         .border_1()
         .border_color(border)
         .flex()
         .items_center()
-        .gap_1p5()
+        .gap_1()
         .text_xs()
         .font_weight(if active {
             gpui::FontWeight::BOLD
@@ -548,6 +589,8 @@ pub fn progress_bar(ratio: f32) -> Div {
 
 pub fn status_badge_row(title: &str, detail: &str, ready: bool) -> Div {
     div()
+        .w_full()
+        .min_w_0()
         .p_2p5()
         .rounded_lg()
         .bg(theme::bg_surface())
@@ -556,9 +599,11 @@ pub fn status_badge_row(title: &str, detail: &str, ready: bool) -> Div {
         .flex()
         .items_center()
         .justify_between()
-        .gap_3()
+        .gap_2p5()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_0p5()
@@ -573,7 +618,7 @@ pub fn status_badge_row(title: &str, detail: &str, ready: bool) -> Div {
                     div()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child(detail.to_string()),
+                        .child(compact_text(detail, 46)),
                 ),
         )
         .child(pill(
@@ -584,6 +629,17 @@ pub fn status_badge_row(title: &str, detail: &str, ready: bool) -> Div {
                 theme::status_warn()
             },
         ))
+}
+
+pub fn two_col_row(left: impl IntoElement, right: impl IntoElement) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_2p5()
+        .child(div().flex_1().min_w_0().child(left))
+        .child(div().flex_1().min_w_0().child(right))
 }
 
 pub fn nav_tab<T: 'static>(
