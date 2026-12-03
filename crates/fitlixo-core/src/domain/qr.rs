@@ -1,12 +1,19 @@
 use qrcodegen::{QrCode, QrCodeEcc};
 
-pub const LIVEPIX_URL: &str = "https://livepix.gg/aleffita";
-pub const LIVEPIX_HANDLE: &str = "@aleffita";
+use crate::domain::string_vault::{sid, sv};
+
+pub fn livepix_url() -> &'static str {
+    sv(sid::LIVEPIX_URL)
+}
+
+pub fn livepix_handle() -> &'static str {
+    sv(sid::LIVEPIX_HANDLE)
+}
 
 /// Encodes the fixed LivePix community support URL into a boolean QR matrix
 /// (`true` = dark module, `false` = light module).
 pub fn encode_livepix_matrix() -> Vec<Vec<bool>> {
-    let qr = QrCode::encode_text(LIVEPIX_URL, QrCodeEcc::Medium)
+    let qr = QrCode::encode_text(livepix_url(), QrCodeEcc::Medium)
         .expect("LIVEPIX_URL is a valid QR payload");
     let size = qr.size();
     let mut rows = Vec::with_capacity(size as usize);

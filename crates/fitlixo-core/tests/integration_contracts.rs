@@ -2,6 +2,7 @@ use std::process::Command;
 
 use fitlixo_core::adapters::OsCommandExecutor;
 use fitlixo_core::domain::f1_settings::{F1Preset, F1Settings};
+use fitlixo_core::domain::string_vault::{sid, sv};
 use fitlixo_core::services::{git_service, saves_manager, updater_service};
 
 #[test]
@@ -158,7 +159,7 @@ fn contract_f1_settings_preset_persistence() {
     s.apply_preset(F1Preset::High);
     s.save_to_file(&file).unwrap();
     let loaded = F1Settings::load_from_file(&file);
-    assert_eq!(loaded.get("DARNER_MENU_CONSOLE"), "series-x");
+    assert_eq!(loaded.get("DARNER_MENU_CONSOLE"), sv(sid::CLI_CONSOLE_HIGH));
     assert_eq!(loaded.get("DARNER_MENU_RES"), "1080to1440");
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -16,5 +16,6 @@ pub use domain::math_accel::{EngramFingerprint, LyapunovMemoryController, PrepMa
 pub use domain::profile::{
     DlssMode, FrameGenMode, LaunchProfile, PrecompileMode, RayTracingMode, ScalingMode,
 };
-pub use domain::qr::{LIVEPIX_HANDLE, LIVEPIX_URL, encode_livepix_matrix, livepix_qr_svg};
+pub use domain::qr::{encode_livepix_matrix, livepix_handle, livepix_qr_svg, livepix_url};
+pub use domain::string_vault::{sid, sv};
 pub use ports::{CommandExecutor, CommandOutput};

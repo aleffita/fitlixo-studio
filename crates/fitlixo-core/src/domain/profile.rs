@@ -3,6 +3,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::string_vault::{sid, sv};
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DlssMode {
@@ -15,9 +17,9 @@ pub enum DlssMode {
 impl DlssMode {
     pub fn as_cli_str(self) -> &'static str {
         match self {
-            Self::Quality => "quality",
-            Self::Balanced => "balanced",
-            Self::Performance => "performance",
+            Self::Quality => sv(sid::DLSS_QUALITY),
+            Self::Balanced => sv(sid::DLSS_BALANCED),
+            Self::Performance => sv(sid::DLSS_PERF),
             Self::Ultra => "ultra",
         }
     }
@@ -59,7 +61,7 @@ pub enum PrecompileMode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LaunchProfile {
     pub display_name: String,
-    pub series_x: bool,
+    pub high_profile: bool,
     pub scaling_mode: ScalingMode,
     pub frame_gen: FrameGenMode,
     pub ray_tracing: RayTracingMode,
@@ -73,10 +75,10 @@ pub struct LaunchProfile {
 }
 
 impl LaunchProfile {
-    pub fn series_x_recommended() -> Self {
+    pub fn recommended_tier() -> Self {
         Self {
-            display_name: "Series X Recommended (1080p+ Dynamic)".to_string(),
-            series_x: true,
+            display_name: sv(sid::PROF_DISP_HIGH_REC).to_string(),
+            high_profile: true,
             scaling_mode: ScalingMode::Lowest(1080),
             frame_gen: FrameGenMode::Off,
             ray_tracing: RayTracingMode::Off,
@@ -90,17 +92,17 @@ impl LaunchProfile {
         }
     }
 
-    pub fn series_x_no_freeze() -> Self {
-        let mut p = Self::series_x_recommended();
-        p.display_name = "Series X No-Freeze (Async Shaders)".to_string();
+    pub fn async_shaders_tier() -> Self {
+        let mut p = Self::recommended_tier();
+        p.display_name = sv(sid::PROF_DISP_HIGH_ASYNC).to_string();
         p.shader_wait_ms = Some(0);
         p
     }
 
-    pub fn series_s_dlss() -> Self {
+    pub fn upscaled_tier() -> Self {
         Self {
-            display_name: "Series S + DLSS Quality".to_string(),
-            series_x: false,
+            display_name: sv(sid::PROF_DISP_COMPACT_UPSCALED).to_string(),
+            high_profile: false,
             scaling_mode: ScalingMode::Dlss(DlssMode::Quality),
             frame_gen: FrameGenMode::Dlss(2),
             ray_tracing: RayTracingMode::Off,
@@ -117,24 +119,30 @@ impl LaunchProfile {
     pub fn default_presets() -> BTreeMap<String, Self> {
         let mut map = BTreeMap::new();
         map.insert(
-            "series_x_recommended".to_string(),
-            Self::series_x_recommended(),
+            sv(sid::PROF_KEY_HIGH_REC).to_string(),
+            Self::recommended_tier(),
         );
-        map.insert("series_x_no_freeze".to_string(), Self::series_x_no_freeze());
-        map.insert("series_s_dlss".to_string(), Self::series_s_dlss());
+        map.insert(
+            sv(sid::PROF_KEY_HIGH_ASYNC).to_string(),
+            Self::async_shaders_tier(),
+        );
+        map.insert(
+            sv(sid::PROF_KEY_COMPACT_UPSCALED).to_string(),
+            Self::upscaled_tier(),
+        );
         map
     }
 
     pub fn warnings(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
-        if self.series_x && matches!(self.scaling_mode, ScalingMode::Dlss(_)) {
-            out.push("Series X + -Dlss may render unlit on some translation layers; prefer -Lowest 1080 or Series S for DLSS.");
+        if self.high_profile && matches!(self.scaling_mode, ScalingMode::Dlss(_)) {
+            out.push(sv(sid::WARN_CONSOLE_DLSS));
         }
         if matches!(
             self.ray_tracing,
             RayTracingMode::Software | RayTracingMode::HardwareDxr
         ) {
-            out.push("Ray Tracing increases initial shader translation time significantly.");
+            out.push("Hardware/Software Ray Tracing increases initial shader translation time.");
         }
         out
     }
@@ -148,8 +156,8 @@ impl LaunchProfile {
         let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "''"));
         let mut args = vec![format!("-Exe {}", quote(package_exe))];
 
-        if self.series_x {
-            args.push("-SeriesX".to_string());
+        if self.high_profile {
+            args.push(sv(sid::CLI_PS_CONSOLE_HIGH).to_string());
         }
         match self.scaling_mode {
             ScalingMode::Lowest(h) => args.push(format!("-Lowest {h}")),
@@ -212,11 +220,11 @@ impl LaunchProfile {
         let mut args = vec![
             "play".to_string(),
             package_exe.display().to_string(),
-            "--console".to_string(),
-            if self.series_x {
-                "series-x"
+            sv(sid::CLI_CONSOLE_FLAG).to_string(),
+            if self.high_profile {
+                sv(sid::CLI_CONSOLE_HIGH)
             } else {
-                "series-s"
+                sv(sid::CLI_CONSOLE_COMPACT)
             }
             .to_string(),
         ];
@@ -259,13 +267,13 @@ mod tests {
 
     #[test]
     fn builds_valid_commands_and_escapes_quotes() {
-        let mut profile = LaunchProfile::series_x_recommended();
+        let mut profile = LaunchProfile::recommended_tier();
         let cmd = profile.build_powershell_command(
             &PathBuf::from(r"C:\projects\rt\scripts\play-nvidia.ps1"),
             &PathBuf::from(r"D:\Pkg's\title.exe"),
             true,
         );
-        assert!(cmd.contains("-SeriesX"));
+        assert!(cmd.contains(sv(sid::CLI_PS_CONSOLE_HIGH)));
         assert!(cmd.contains("-NoPrecompile"));
         assert!(cmd.contains("D:\\Pkg''s\\title.exe"));
         assert!(profile.warnings().is_empty());

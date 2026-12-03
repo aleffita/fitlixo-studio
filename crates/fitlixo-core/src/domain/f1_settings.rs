@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::domain::string_vault::{sid, sv};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum F1Preset {
     Custom,
-    UltraPerformance,
+    Tier1MaxFps,
     Low,
     Medium,
     High,
@@ -15,31 +17,37 @@ pub enum F1Preset {
 impl F1Preset {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Custom => "custom",
-            Self::UltraPerformance => "ultra_performance",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::VeryHigh => "very_high",
-            Self::Max => "max",
+            Self::Custom => sv(sid::PRESET_CUSTOM),
+            Self::Tier1MaxFps => sv(sid::PRESET_ULTRA_PERF),
+            Self::Low => sv(sid::PRESET_LOW),
+            Self::Medium => sv(sid::PRESET_MEDIUM),
+            Self::High => sv(sid::PRESET_HIGH),
+            Self::VeryHigh => sv(sid::PRESET_VERY_HIGH),
+            Self::Max => sv(sid::PRESET_MAX),
         }
     }
 
     pub fn from_str_loose(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "ultra_performance" | "ultraperformance" => Self::UltraPerformance,
-            "low" => Self::Low,
-            "medium" => Self::Medium,
-            "high" => Self::High,
-            "very_high" | "veryhigh" => Self::VeryHigh,
-            "max" => Self::Max,
-            _ => Self::Custom,
+        let norm = s.trim().to_ascii_lowercase();
+        if norm == sv(sid::PRESET_ULTRA_PERF) {
+            Self::Tier1MaxFps
+        } else if norm == sv(sid::PRESET_LOW) {
+            Self::Low
+        } else if norm == sv(sid::PRESET_MEDIUM) {
+            Self::Medium
+        } else if norm == sv(sid::PRESET_HIGH) {
+            Self::High
+        } else if norm == sv(sid::PRESET_VERY_HIGH) {
+            Self::VeryHigh
+        } else if norm == sv(sid::PRESET_MAX) {
+            Self::Max
+        } else {
+            Self::Custom
         }
     }
 }
 
-/// Clean-room 1-to-1 model of all 9 Darner F1 settings pages + presets,
-/// persisted to `darner-settings.txt`.
+/// Persisted overlay settings written to `darner-settings.txt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct F1Settings {
     pub entries: BTreeMap<String, String>,
@@ -50,11 +58,14 @@ impl Default for F1Settings {
     fn default() -> Self {
         let mut entries = BTreeMap::new();
         // Picture
-        entries.insert("DARNER_MENU_PRESET".into(), "custom".into());
-        entries.insert("DARNER_MENU_CONSOLE".into(), "series-x".into());
+        entries.insert("DARNER_MENU_PRESET".into(), sv(sid::PRESET_CUSTOM).into());
+        entries.insert(
+            "DARNER_MENU_CONSOLE".into(),
+            sv(sid::CLI_CONSOLE_HIGH).into(),
+        );
         entries.insert("DARNER_MENU_RES".into(), "1440".into());
         entries.insert("DARNER_MENU_S_RES".into(), "720".into());
-        entries.insert("DARNER_MENU_DLSS".into(), "quality".into());
+        entries.insert("DARNER_MENU_DLSS".into(), sv(sid::DLSS_QUALITY).into());
         entries.insert("DARNER_DLSS_PRESET".into(), "default".into());
         entries.insert("DARNER_HW_RT".into(), "0".into());
         entries.insert("DARNER_BVH_BUILDER".into(), "0".into());
@@ -155,10 +166,10 @@ impl F1Settings {
         self.set("DARNER_MENU_PRESET", preset.as_str());
         match preset {
             F1Preset::Custom => {}
-            F1Preset::UltraPerformance => {
-                self.set("DARNER_MENU_CONSOLE", "series-s");
+            F1Preset::Tier1MaxFps => {
+                self.set("DARNER_MENU_CONSOLE", sv(sid::CLI_CONSOLE_COMPACT));
                 self.set("DARNER_MENU_S_RES", "540");
-                self.set("DARNER_MENU_DLSS", "performance");
+                self.set("DARNER_MENU_DLSS", sv(sid::DLSS_PERF));
                 self.set("DARNER_HW_RT", "0");
                 self.set("DARNER_BVH_BUILDER", "0");
                 self.set("DARNER_AMBIENT", "off");
@@ -168,45 +179,45 @@ impl F1Settings {
                 self.set("DARNER_PAINTED_EVERY", "off");
             }
             F1Preset::Low => {
-                self.set("DARNER_MENU_CONSOLE", "series-s");
+                self.set("DARNER_MENU_CONSOLE", sv(sid::CLI_CONSOLE_COMPACT));
                 self.set("DARNER_MENU_S_RES", "540");
-                self.set("DARNER_MENU_DLSS", "performance");
+                self.set("DARNER_MENU_DLSS", sv(sid::DLSS_PERF));
                 self.set("DARNER_HW_RT", "0");
                 self.set("DARNER_BVH_BUILDER", "0");
                 self.set("DARNER_AMBIENT", "0.8");
                 self.set("DARNER_PAINTED_EVERY", "off");
             }
             F1Preset::Medium => {
-                self.set("DARNER_MENU_CONSOLE", "series-s");
+                self.set("DARNER_MENU_CONSOLE", sv(sid::CLI_CONSOLE_COMPACT));
                 self.set("DARNER_MENU_S_RES", "720");
-                self.set("DARNER_MENU_DLSS", "quality");
+                self.set("DARNER_MENU_DLSS", sv(sid::DLSS_QUALITY));
                 self.set("DARNER_HW_RT", "0");
                 self.set("DARNER_BVH_BUILDER", "0");
                 self.set("DARNER_AMBIENT", "0.8");
                 self.set("DARNER_PAINTED_EVERY", "off");
             }
             F1Preset::High => {
-                self.set("DARNER_MENU_CONSOLE", "series-x");
+                self.set("DARNER_MENU_CONSOLE", sv(sid::CLI_CONSOLE_HIGH));
                 self.set("DARNER_MENU_RES", "1080to1440");
-                self.set("DARNER_MENU_DLSS", "quality");
+                self.set("DARNER_MENU_DLSS", sv(sid::DLSS_QUALITY));
                 self.set("DARNER_HW_RT", "0");
                 self.set("DARNER_BVH_BUILDER", "0");
                 self.set("DARNER_AMBIENT", "0.8");
                 self.set("DARNER_PAINTED_EVERY", "off");
             }
             F1Preset::VeryHigh => {
-                self.set("DARNER_MENU_CONSOLE", "series-x");
+                self.set("DARNER_MENU_CONSOLE", sv(sid::CLI_CONSOLE_HIGH));
                 self.set("DARNER_MENU_RES", "1440");
-                self.set("DARNER_MENU_DLSS", "dlaa");
+                self.set("DARNER_MENU_DLSS", sv(sid::DLSS_DLAA));
                 self.set("DARNER_HW_RT", "0");
                 self.set("DARNER_BVH_BUILDER", "1");
                 self.set("DARNER_AMBIENT", "0.8");
                 self.set("DARNER_PAINTED_EVERY", "off");
             }
             F1Preset::Max => {
-                self.set("DARNER_MENU_CONSOLE", "series-x");
+                self.set("DARNER_MENU_CONSOLE", sv(sid::CLI_CONSOLE_HIGH));
                 self.set("DARNER_MENU_RES", "4k");
-                self.set("DARNER_MENU_DLSS", "dlaa");
+                self.set("DARNER_MENU_DLSS", sv(sid::DLSS_DLAA));
                 self.set("DARNER_HW_RT", "1");
                 self.set("DARNER_BVH_BUILDER", "1");
                 self.set("DARNER_AMBIENT", "0.8");
@@ -271,7 +282,7 @@ mod tests {
         assert_eq!(s.get("DARNER_CUSTOM_KEY"), "99");
 
         for preset in [
-            F1Preset::UltraPerformance,
+            F1Preset::Tier1MaxFps,
             F1Preset::Low,
             F1Preset::Medium,
             F1Preset::High,

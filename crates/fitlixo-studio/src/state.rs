@@ -5,19 +5,27 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use fitlixo_core::adapters::OsCommandExecutor;
 use fitlixo_core::domain::bindings::KeyBindings;
 use fitlixo_core::domain::f1_settings::{F1Preset, F1Settings};
-use fitlixo_core::domain::lockfile::{FitLixoLockfile, RuntimeBackend};
-use fitlixo_core::domain::math_accel::{PrepManifest, Robdd};
+use fitlixo_core::domain::lockfile::{
+    FitLixoLockfile, RuntimeBackend, default_darner_repo, default_xmem_repo,
+};
+use fitlixo_core::domain::math_accel::PrepManifest;
+use fitlixo_core::domain::string_vault::{sid, sv};
 use fitlixo_core::services::darner_service::{self, DarnerSdkStatus};
 use fitlixo_core::services::git_service::{self, RepoStatus};
 use fitlixo_core::services::package_validator::{PackageValidation, validate_package_dir};
+use fitlixo_core::services::provisioner::{
+    self, DependencyStatus, inspect_dependencies, resolve_darner_home,
+};
 use fitlixo_core::services::rig_doctor::{RigDoctorReport, kill_running_runtimes, run_rig_doctor};
 use fitlixo_core::services::saves_manager::{backup_saves, latest_log_file, summarize_frame_times};
+use fitlixo_core::services::shader_recompiler::{
+    self, ShaderProgressUpdate, ShaderRecompileReport, compute_profile_robdd_hash,
+};
 use fitlixo_core::services::updater_service::{self, UpdateCheckResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {
     Dashboard,
-    Onboarding,
     Config,
     Updates,
     Tools,
@@ -41,7 +49,6 @@ pub enum FolderTarget {
     PackageDir,
     DarnerDir,
     XMemDir,
-    SourceDir,
     DataDir,
 }
 
@@ -50,12 +57,28 @@ pub enum BgEvent {
     FolderPicked(FolderTarget, PathBuf),
     RigDoctor(RigDoctorReport),
     SourceRepoStatus(RepoStatus),
+    RepoProbes {
+        darner: Result<String, String>,
+        xmem: Result<String, String>,
+    },
+    DepsProvisioned {
+        res: Result<(), String>,
+        release_tag: Option<String>,
+        darner_exe: Option<PathBuf>,
+    },
+    ShaderProgress(ShaderProgressUpdate),
+    ShaderFinished(Result<ShaderRecompileReport, String>),
     DarnerVersion(String),
     StudioUpdate(Result<UpdateCheckResult, String>),
     TaskFinished(String),
 }
 
 pub struct AppState {
+    pub wizard_active: bool,
+    pub wizard_step: u8,
+    pub wizard_build_from_source: bool,
+    pub wizard_include_mfg: bool,
+    pub wizard_run_darner_preload: bool,
     pub active_tab: NavSection,
     pub config_subtab: ConfigSubTab,
     pub lockfile: FitLixoLockfile,
@@ -65,7 +88,12 @@ pub struct AppState {
     pub rig: RigDoctorReport,
     pub pkg_validation: Option<PackageValidation>,
     pub darner_sdk: DarnerSdkStatus,
+    pub deps_status: DependencyStatus,
     pub source_repo: RepoStatus,
+    pub darner_repo_probe: Option<Result<String, String>>,
+    pub xmem_repo_probe: Option<Result<String, String>>,
+    pub shader_progress: Option<ShaderProgressUpdate>,
+    pub shader_report: Option<Result<ShaderRecompileReport, String>>,
     pub boot_certified: bool,
     pub studio_update: Option<Result<UpdateCheckResult, String>>,
     pub logs: Vec<String>,
@@ -93,18 +121,22 @@ impl AppState {
             .clone()
             .unwrap_or_else(|| lockfile.darner.darner_dir.join("darner.exe"));
         let darner_sdk = darner_service::check_darner_status(&darner_exe);
+        let deps_status = inspect_dependencies(&lockfile);
         let source_repo = git_service::inspect_repo(&exec, &lockfile.source_layer.source_dir);
         let boot_certified = Self::check_boot_cert(&lockfile);
         let (tx, rx) = mpsc::channel();
 
-        let active_tab = if lockfile.package_dir.is_none() {
-            NavSection::Onboarding
-        } else {
-            NavSection::Dashboard
-        };
+        let wizard_active = !lockfile.onboarding_completed;
+        let recommend_mfg =
+            rig.cuda_uma.gpu_name.contains("RTX 20") || rig.cuda_uma.gpu_name.contains("RTX 30");
 
         Self {
-            active_tab,
+            wizard_active,
+            wizard_step: 1,
+            wizard_build_from_source: false,
+            wizard_include_mfg: recommend_mfg,
+            wizard_run_darner_preload: true,
+            active_tab: NavSection::Dashboard,
             config_subtab: ConfigSubTab::Picture,
             lockfile,
             f1_settings,
@@ -113,17 +145,19 @@ impl AppState {
             rig,
             pkg_validation,
             darner_sdk,
+            deps_status,
             source_repo,
+            darner_repo_probe: None,
+            xmem_repo_probe: None,
+            shader_progress: None,
+            shader_report: None,
             boot_certified,
             studio_update: None,
             logs: vec![
-                format!(
-                    "FitLixo Studio v{} ready (Clean-Room Synthwave Edition).",
-                    env!("CARGO_PKG_VERSION")
-                ),
+                format!("FitLixo Studio v{} ready.", env!("CARGO_PKG_VERSION")),
                 format!("Lockfile: {}", lock_path.display()),
             ],
-            console_open: true,
+            console_open: false,
             busy: false,
             rx,
             tx,
@@ -131,14 +165,7 @@ impl AppState {
     }
 
     pub fn profile_robdd_hash(lock: &FitLixoLockfile) -> u64 {
-        let p = lock.active_profile_cfg();
-        let mut bdd = Robdd::new();
-        let mut root = bdd.var(if p.series_x { 1 } else { 0 });
-        if p.fullscreen {
-            let v = bdd.var(2);
-            root = bdd.and(root, v);
-        }
-        bdd.canonical_hash(root)
+        compute_profile_robdd_hash(lock)
     }
 
     pub fn check_boot_cert(lock: &FitLixoLockfile) -> bool {
@@ -190,6 +217,7 @@ impl AppState {
             .clone()
             .unwrap_or_else(|| self.lockfile.darner.darner_dir.join("darner.exe"));
         self.darner_sdk = darner_service::check_darner_status(&darner_exe);
+        self.deps_status = inspect_dependencies(&self.lockfile);
         self.source_repo = git_service::inspect_repo(&exec, &self.lockfile.source_layer.source_dir);
         self.boot_certified = Self::check_boot_cert(&self.lockfile);
     }
@@ -220,12 +248,20 @@ impl AppState {
         self.save_f1_settings();
     }
 
-    pub fn cycle_f1_setting(&mut self, key: &str, options: &[&str]) {
-        let cur = self.f1_settings.get(key);
-        let idx = options.iter().position(|&o| o == cur).unwrap_or(0);
-        let next = options[(idx + 1) % options.len()];
-        self.f1_settings.set(key, next);
+    pub fn set_f1_value(&mut self, key: &str, value: &str) {
+        self.f1_settings.set(key, value);
         self.save_f1_settings();
+    }
+
+    pub fn set_f1_preset(&mut self, preset: F1Preset) {
+        self.apply_f1_preset(preset);
+        let prof_key = match preset {
+            F1Preset::Tier1MaxFps => sv(sid::PROF_KEY_COMPACT_UPSCALED),
+            F1Preset::Low | F1Preset::Medium | F1Preset::High => sv(sid::PROF_KEY_HIGH_REC),
+            F1Preset::VeryHigh | F1Preset::Max | F1Preset::Custom => sv(sid::PROF_KEY_HIGH_ASYNC),
+        };
+        self.lockfile.active_profile = prof_key.to_string();
+        self.save_lock();
     }
 
     pub fn reset_f1_settings(&mut self) {
@@ -240,6 +276,74 @@ impl AppState {
             let drain = self.logs.len() - 250;
             self.logs.drain(0..drain);
         }
+    }
+
+    pub fn apply_mirror_from_clipboard(&mut self, target: RuntimeBackend, clip: Option<String>) {
+        let Some(raw) = clip else {
+            self.push_log("[!] Clipboard is empty — copy a Git repository or mirror URL first.");
+            return;
+        };
+        let url = raw.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("git@")) {
+            self.push_log(format!("[!] Clipboard text is not a valid Git URL: {url}"));
+            return;
+        }
+        match target {
+            RuntimeBackend::Darner => {
+                self.lockfile.darner.repo_url = url.to_string();
+                self.darner_repo_probe = None;
+                self.push_log(format!("[+] Updated Darner repo/mirror -> {url}"));
+            }
+            RuntimeBackend::XMem => {
+                self.lockfile.xmem.repo_url = url.to_string();
+                self.xmem_repo_probe = None;
+                self.push_log(format!("[+] Updated VIctory-xmem repo/mirror -> {url}"));
+            }
+            RuntimeBackend::SourceLayer => {
+                if !self.lockfile.source_layer.repo_url.is_empty()
+                    && self.lockfile.source_layer.repo_url != url
+                    && !self
+                        .lockfile
+                        .source_layer
+                        .mirror_urls
+                        .iter()
+                        .any(|m| m == url)
+                {
+                    self.lockfile
+                        .source_layer
+                        .mirror_urls
+                        .push(self.lockfile.source_layer.repo_url.clone());
+                }
+                self.lockfile.source_layer.repo_url = url.to_string();
+                self.push_log(format!("[+] Updated SourceLayer repo/mirror -> {url}"));
+            }
+        }
+        self.save_lock();
+    }
+
+    pub fn reset_default_repos(&mut self) {
+        self.lockfile.darner.repo_url = default_darner_repo().to_string();
+        self.lockfile.xmem.repo_url = default_xmem_repo().to_string();
+        self.darner_repo_probe = None;
+        self.xmem_repo_probe = None;
+        self.save_lock();
+        self.push_log("[+] Restored default upstream repositories.");
+    }
+
+    pub fn complete_onboarding_and_unlock(&mut self, launch_immediately: bool) {
+        self.lockfile.onboarding_completed = true;
+        self.wizard_active = false;
+        self.active_tab = NavSection::Dashboard;
+        self.save_lock();
+        self.push_log("[+] Onboarding completed — FitLixo Studio unlocked!");
+        if launch_immediately {
+            self.launch_runtime(false);
+        }
+    }
+
+    pub fn reopen_wizard(&mut self, step: u8) {
+        self.wizard_active = true;
+        self.wizard_step = step.clamp(1, 5);
     }
 
     pub fn poll_events(&mut self) -> bool {
@@ -278,10 +382,6 @@ impl AppState {
                             self.lockfile.xmem.xmem_dir = path.clone();
                             self.push_log(format!("[+] XMem dir set: {}", path.display()));
                         }
-                        FolderTarget::SourceDir => {
-                            self.lockfile.source_layer.source_dir = path.clone();
-                            self.push_log(format!("[+] SourceLayer dir set: {}", path.display()));
-                        }
                         FolderTarget::DataDir => {
                             self.lockfile.data_dir = path.clone();
                             self.push_log(format!("[+] Data dir set: {}", path.display()));
@@ -297,6 +397,48 @@ impl AppState {
                 BgEvent::SourceRepoStatus(status) => {
                     self.source_repo = status;
                     self.busy = false;
+                }
+                BgEvent::RepoProbes { darner, xmem } => {
+                    self.darner_repo_probe = Some(darner);
+                    self.xmem_repo_probe = Some(xmem);
+                    self.busy = false;
+                    self.push_log("[+] Completed live repository health probes.");
+                }
+                BgEvent::DepsProvisioned {
+                    res,
+                    release_tag,
+                    darner_exe,
+                } => {
+                    if let Some(tag) = release_tag {
+                        self.lockfile.darner.release_tag = tag;
+                    }
+                    if let Some(exe) = darner_exe {
+                        self.lockfile.darner.darner_exe_path = Some(exe);
+                    }
+                    self.save_lock();
+                    self.busy = false;
+                    match res {
+                        Ok(()) => self.push_log("[+] All runtime & SDK dependencies provisioned."),
+                        Err(e) => self.push_log(format!("[-] Provisioning failed: {e}")),
+                    }
+                }
+                BgEvent::ShaderProgress(progress) => {
+                    self.shader_progress = Some(progress);
+                }
+                BgEvent::ShaderFinished(res) => {
+                    self.busy = false;
+                    match &res {
+                        Ok(rep) => {
+                            self.save_f1_settings();
+                            self.save_lock();
+                            self.push_log(format!(
+                                "[+] Shader cache ready in {} ms ({} files, {} indexed).",
+                                rep.elapsed_ms, rep.artifacts_scanned, rep.total_vault_entries,
+                            ));
+                        }
+                        Err(e) => self.push_log(format!("[-] Shader preparation failed: {e}")),
+                    }
+                    self.shader_report = Some(res);
                 }
                 BgEvent::DarnerVersion(tag) => {
                     self.lockfile.darner.release_tag = tag.clone();
@@ -337,9 +479,117 @@ impl AppState {
         });
     }
 
+    pub fn probe_upstream_repos_async(&mut self) {
+        self.busy = true;
+        let darner_url = self.lockfile.darner.repo_url.clone();
+        let xmem_url = self.lockfile.xmem.repo_url.clone();
+        let tx = self.tx.clone();
+        self.push_log("[*] Probing Darner & VIctory-xmem repositories via git ls-remote...");
+        std::thread::spawn(move || {
+            let exec = OsCommandExecutor;
+            let darner = git_service::probe_repo_url(&exec, &darner_url);
+            let xmem = git_service::probe_repo_url(&exec, &xmem_url);
+            let _ = tx.send(BgEvent::RepoProbes { darner, xmem });
+        });
+    }
+
+    pub fn provision_all_deps_async(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let mut lock = self.lockfile.clone();
+        let build_from_source = self.wizard_build_from_source;
+        let include_mfg = self.wizard_include_mfg;
+        let tx = self.tx.clone();
+        self.push_log(
+            "[*] Starting integrated runtime + SDK provisioning (Agility, Streamline/DLSS, FSR3)...",
+        );
+
+        std::thread::spawn(move || {
+            let tx_log = tx.clone();
+            let mut log_fn = |line: String| {
+                let _ = tx_log.send(BgEvent::Log(line));
+            };
+            let res = provisioner::provision_full_stack(
+                &mut lock,
+                build_from_source,
+                include_mfg,
+                &mut log_fn,
+            );
+            let _ = tx.send(BgEvent::DepsProvisioned {
+                res,
+                release_tag: Some(lock.darner.release_tag),
+                darner_exe: lock.darner.darner_exe_path,
+            });
+        });
+    }
+
+    pub fn run_shader_recompilation_async(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.shader_report = None;
+        let mut lock = self.lockfile.clone();
+        let mut f1 = self.f1_settings.clone();
+        let phys_mb = self.rig.avail_phys_mb;
+        let commit_mb = self.rig.avail_commit_mb;
+        let run_darner_preload = self.wizard_run_darner_preload;
+        let darner_home = resolve_darner_home(&lock);
+        let tx = self.tx.clone();
+        self.push_log("[*] Starting shader cache & boot preparation...");
+
+        std::thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let res = shader_recompiler::run_fast_shader_recompilation(
+                &mut lock,
+                &mut f1,
+                phys_mb,
+                commit_mb,
+                |update| {
+                    let _ = tx_prog.send(BgEvent::ShaderProgress(update));
+                },
+            );
+
+            if let Ok(ref rep) = res
+                && run_darner_preload
+                && let Some(pkg_dir) = lock.package_dir.as_deref()
+            {
+                let darner_exe = lock
+                    .darner
+                    .darner_exe_path
+                    .clone()
+                    .unwrap_or_else(|| lock.darner.darner_dir.join("darner.exe"));
+                if darner_exe.exists() {
+                    let tx_p = tx.clone();
+                    let tx_l = tx.clone();
+                    if let Err(e) = shader_recompiler::run_darner_headless_preload(
+                        &darner_exe,
+                        pkg_dir,
+                        rep.recommended_workers,
+                        Some(&darner_home),
+                        |u| {
+                            let _ = tx_p.send(BgEvent::ShaderProgress(u));
+                        },
+                        |l| {
+                            let _ = tx_l.send(BgEvent::Log(l));
+                        },
+                    ) {
+                        let _ = tx.send(BgEvent::Log(format!(
+                            "[!] Optional Darner headless preload skipped: {e}"
+                        )));
+                    }
+                }
+            }
+
+            let _ = tx.send(BgEvent::ShaderFinished(res));
+        });
+    }
+
     pub fn launch_runtime(&mut self, dry_run: bool) {
         let Some(pkg_dir) = self.lockfile.package_dir.clone() else {
-            self.push_log("[-] Set the package folder first in Onboarding.");
+            self.push_log("[-] Set the package folder first in Tools & Setup.");
             return;
         };
         if self.lockfile.package_exe_name.is_empty() {
@@ -370,7 +620,7 @@ impl AppState {
                     darner_cfg.texture_room_percent,
                 );
                 let _ = tx.send(BgEvent::Log(format!(
-                    "[*] Darner: {} {}",
+                    "[*] Darner (headless UI suppressed): {} {}",
                     exe.display(),
                     args.join(" ")
                 )));
@@ -382,6 +632,7 @@ impl AppState {
                 }
                 let mut cmd = Command::new(&exe);
                 cmd.args(&args);
+                cmd.env("DARNER_PRELOAD", "0");
                 for (k, v) in envs {
                     cmd.env(k, v);
                 }
@@ -401,7 +652,7 @@ impl AppState {
             }
             RuntimeBackend::XMem => {
                 let _ = tx.send(BgEvent::TaskFinished(
-                    "[*] XMem targets Linux/Proton (./run.sh play).".to_string(),
+                    "[*] XMem targets Linux/Proton (./run.sh play); Windows uses CUDA UVA via Darner.".to_string(),
                 ));
             }
             RuntimeBackend::SourceLayer => {
@@ -445,6 +696,15 @@ impl AppState {
         });
     }
 
+    pub fn launch_companion_hud(&mut self) {
+        if let Ok(exe) = std::env::current_exe() {
+            match Command::new(exe).arg("--overlay").spawn() {
+                Ok(_) => self.push_log("[+] Opened Synthwave Companion Overlay HUD."),
+                Err(e) => self.push_log(format!("[-] Failed opening Companion HUD: {e}")),
+            }
+        }
+    }
+
     pub fn certify_smart_boot_now(&mut self) {
         let Some(pkg_dir) = &self.lockfile.package_dir else {
             self.push_log("[-] Set package_dir first.");
@@ -472,7 +732,7 @@ impl AppState {
             let path = PrepManifest::default_path(&FitLixoLockfile::default_home_dir());
             if manifest.save(&path).is_ok() {
                 self.boot_certified = true;
-                self.push_log("[+] O(1) Smart Boot Lock certified!");
+                self.push_log("[+] Fast boot lock certified.");
             }
         } else {
             self.push_log("[-] Cannot certify: runtime executable or package files missing.");

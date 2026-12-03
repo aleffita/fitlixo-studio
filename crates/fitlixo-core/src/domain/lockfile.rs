@@ -6,10 +6,17 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::domain::profile::LaunchProfile;
+use crate::domain::string_vault::{sid, sv};
 
 pub const LOCKFILE_SCHEMA_VERSION: u32 = 2;
-pub const DEFAULT_DARNER_REPO: &str = "https://github.com/tyr0nsur/Darner";
-pub const DEFAULT_XMEM_REPO: &str = "https://github.com/lobomfz/VIctory-xmem";
+
+pub fn default_darner_repo() -> &'static str {
+    sv(sid::REPO_DARNER_DEFAULT)
+}
+
+pub fn default_xmem_repo() -> &'static str {
+    sv(sid::REPO_XMEM_DEFAULT)
+}
 
 #[derive(Debug, Error)]
 pub enum LockfileError {
@@ -47,7 +54,7 @@ impl Default for DarnerConfig {
             .map(|b| b.home_dir().join("projects"))
             .unwrap_or_else(|| PathBuf::from("projects"));
         Self {
-            repo_url: DEFAULT_DARNER_REPO.to_string(),
+            repo_url: default_darner_repo().to_string(),
             darner_dir: base_projects.join("darner"),
             darner_exe_path: None,
             darner_home: None,
@@ -74,7 +81,7 @@ impl Default for XMemConfig {
             .map(|b| b.home_dir().join("projects"))
             .unwrap_or_else(|| PathBuf::from("projects"));
         Self {
-            repo_url: DEFAULT_XMEM_REPO.to_string(),
+            repo_url: default_xmem_repo().to_string(),
             xmem_dir: base_projects.join("victory-xmem"),
             keep_free_mb: 8192,
             preset: "high".to_string(),
@@ -153,6 +160,8 @@ impl Default for TrustState {
 pub struct FitLixoLockfile {
     pub schema_version: u32,
     pub studio_version: String,
+    #[serde(default)]
+    pub onboarding_completed: bool,
     pub active_runtime: RuntimeBackend,
     pub package_dir: Option<PathBuf>,
     pub package_exe_name: String,
@@ -192,11 +201,12 @@ impl FitLixoLockfile {
         Self {
             schema_version: LOCKFILE_SCHEMA_VERSION,
             studio_version: env!("CARGO_PKG_VERSION").to_string(),
+            onboarding_completed: false,
             active_runtime: RuntimeBackend::Darner,
             package_dir: None,
             package_exe_name: String::new(),
             data_dir: base_projects.join("fitlixo-data"),
-            active_profile: "series_x_recommended".to_string(),
+            active_profile: sv(sid::PROF_KEY_HIGH_REC).to_string(),
             profiles: LaunchProfile::default_presets(),
             darner: DarnerConfig::default(),
             xmem: XMemConfig::default(),
@@ -232,7 +242,7 @@ impl FitLixoLockfile {
         self.profiles
             .get(&self.active_profile)
             .cloned()
-            .unwrap_or_else(LaunchProfile::series_x_recommended)
+            .unwrap_or_else(LaunchProfile::recommended_tier)
     }
 
     pub fn import_legacy_ini(&mut self, ini_path: &Path) -> Result<bool, LockfileError> {

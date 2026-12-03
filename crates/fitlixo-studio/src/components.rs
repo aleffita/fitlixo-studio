@@ -1,4 +1,4 @@
-use fitlixo_core::domain::qr::{LIVEPIX_HANDLE, encode_livepix_matrix};
+use fitlixo_core::domain::qr::{encode_livepix_matrix, livepix_handle};
 use gpui::{
     AnyElement, Bounds, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
     PathBuilder, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div,
@@ -39,6 +39,7 @@ pub fn pill(label: impl Into<SharedString>, color: Hsla) -> Div {
         .border_1()
         .border_color(color)
         .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(color)
         .child(label.into())
 }
@@ -57,8 +58,8 @@ pub fn primary_button(
         .text_sm()
         .font_weight(gpui::FontWeight::BOLD)
         .cursor_pointer()
-        .hover(|s| s.opacity(0.9))
-        .active(|s| s.opacity(0.75))
+        .hover(|s| s.opacity(0.92))
+        .active(|s| s.opacity(0.78))
         .child(label.into())
 }
 
@@ -101,6 +102,218 @@ pub fn danger_button(
         .cursor_pointer()
         .hover(|s| s.opacity(0.85))
         .child(label.into())
+}
+
+/// Tactile horizontal segmented selector bar where every choice is directly selectable.
+pub fn segmented_selector<T: 'static, V: Clone + PartialEq + 'static>(
+    id_prefix: &'static str,
+    options: &[(String, V)],
+    current: &V,
+    cx: &mut Context<T>,
+    on_select: impl Fn(&mut T, V, &mut Context<T>) + Copy + 'static,
+) -> Div {
+    div()
+        .p_0p5()
+        .rounded_lg()
+        .bg(theme::bg_canvas())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_0p5()
+        .children(options.iter().enumerate().map(|(idx, (label, value))| {
+            let active = value == current;
+            let val = value.clone();
+            let base = div()
+                .id(SharedString::from(format!("{id_prefix}-{idx}")))
+                .px_2p5()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .cursor_pointer();
+            let styled = if active {
+                base.bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::accent_cyan())
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(theme::text_primary())
+            } else {
+                base.text_color(theme::text_muted())
+                    .hover(|s| s.bg(theme::bg_surface()).text_color(theme::text_primary()))
+            };
+            styled
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    on_select(this, val.clone(), cx);
+                    cx.notify();
+                }))
+                .child(label.clone())
+        }))
+}
+
+/// Real sliding capsule toggle switch row.
+pub fn switch_control<T: 'static>(
+    id: impl Into<gpui::ElementId>,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    checked: bool,
+    cx: &mut Context<T>,
+    on_toggle: impl Fn(&mut T, &mut Context<T>) + Copy + 'static,
+) -> gpui::Stateful<Div> {
+    let track = div()
+        .w(px(36.0))
+        .h(px(20.0))
+        .rounded_full()
+        .p_0p5()
+        .flex()
+        .items_center()
+        .border_1()
+        .border_color(if checked {
+            theme::accent_cyan()
+        } else {
+            theme::border_subtle()
+        })
+        .bg(if checked {
+            theme::accent_cyan()
+        } else {
+            theme::bg_canvas()
+        })
+        .justify_between()
+        .child(if checked {
+            div().w(px(14.0)).h(px(14.0))
+        } else {
+            div()
+                .w(px(14.0))
+                .h(px(14.0))
+                .rounded_full()
+                .bg(theme::text_muted())
+        })
+        .child(if checked {
+            div()
+                .w(px(14.0))
+                .h(px(14.0))
+                .rounded_full()
+                .bg(theme::bg_canvas())
+        } else {
+            div().w(px(14.0)).h(px(14.0))
+        });
+
+    div()
+        .id(id.into())
+        .p_2p5()
+        .rounded_lg()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::bg_elevated()))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            on_toggle(this, cx);
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(subtitle.into()),
+                ),
+        )
+        .child(track)
+}
+
+/// Selectable radio card with genuine circular radio indicator.
+pub fn radio_card<T: 'static>(
+    id: impl Into<gpui::ElementId>,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    selected: bool,
+    cx: &mut Context<T>,
+    on_select: impl Fn(&mut T, &mut Context<T>) + Copy + 'static,
+) -> gpui::Stateful<Div> {
+    let radio_ring = div()
+        .w(px(16.0))
+        .h(px(16.0))
+        .rounded_full()
+        .border_2()
+        .border_color(if selected {
+            theme::accent_cyan()
+        } else {
+            theme::text_muted()
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(if selected {
+            div()
+                .w(px(8.0))
+                .h(px(8.0))
+                .rounded_full()
+                .bg(theme::accent_cyan())
+        } else {
+            div()
+        });
+
+    div()
+        .id(id.into())
+        .flex_1()
+        .p_3()
+        .rounded_xl()
+        .bg(if selected {
+            theme::bg_elevated()
+        } else {
+            theme::bg_surface()
+        })
+        .border_1()
+        .border_color(if selected {
+            theme::accent_cyan()
+        } else {
+            theme::border_subtle()
+        })
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::bg_elevated()))
+        .flex()
+        .items_start()
+        .gap_3()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            on_select(this, cx);
+            cx.notify();
+        }))
+        .child(radio_ring)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::text_primary())
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(subtitle.into()),
+                ),
+        )
 }
 
 pub fn five_star_badge(score: u8) -> Div {
@@ -155,7 +368,6 @@ pub fn retro_sun_canvas(width_px: f32, height_px: f32) -> AnyElement {
                 }
             }
 
-            // Dark violet retro skyline silhouette along the horizon
             let horizon_y = bounds.origin.y + bounds.size.height * 0.88;
             let skyline_bars: [(f32, f32, f32); 9] = [
                 (0.05, 0.09, 0.16),
@@ -184,7 +396,6 @@ pub fn retro_sun_canvas(width_px: f32, height_px: f32) -> AnyElement {
                 }
             }
 
-            // Neon cyan horizon line
             let mut hb = PathBuilder::fill();
             hb.move_to(point(bounds.origin.x, horizon_y));
             hb.line_to(point(bounds.origin.x + bounds.size.width, horizon_y));
@@ -204,10 +415,11 @@ pub fn retro_sun_canvas(width_px: f32, height_px: f32) -> AnyElement {
     .into_any_element()
 }
 
-/// Optional, non-gating LivePix community support QR card painted natively on GPU.
+/// Optional community QR card painted natively.
 pub fn livepix_qr_card(size_px: f32) -> Div {
     let matrix = encode_livepix_matrix();
     let n = matrix.len();
+    let handle = livepix_handle();
     let qr_canvas = canvas(
         |_bounds, _window, _cx| {},
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
@@ -245,7 +457,7 @@ pub fn livepix_qr_card(size_px: f32) -> Div {
         .rounded_xl()
         .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::border_neon())
+        .border_color(theme::border_subtle())
         .flex()
         .flex_col()
         .items_center()
@@ -255,7 +467,7 @@ pub fn livepix_qr_card(size_px: f32) -> Div {
                 .text_xs()
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(theme::accent_gold())
-                .child("SUPPORT (OPTIONAL)"),
+                .child("COMMUNITY SUPPORT"),
         )
         .child(qr_canvas)
         .child(
@@ -269,8 +481,109 @@ pub fn livepix_qr_card(size_px: f32) -> Div {
                 .text_xs()
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(theme::accent_cyan())
-                .child(format!("LivePix {LIVEPIX_HANDLE}")),
+                .child(format!("LivePix {handle}")),
         )
+}
+
+pub fn step_pill(num: u8, label: &str, active: bool, done: bool) -> Div {
+    let border = if active {
+        theme::accent_magenta()
+    } else if done {
+        theme::status_ok()
+    } else {
+        theme::border_subtle()
+    };
+    let bg = if active {
+        theme::bg_elevated()
+    } else {
+        theme::bg_surface()
+    };
+    let text_color = if active {
+        theme::text_primary()
+    } else if done {
+        theme::status_ok()
+    } else {
+        theme::text_muted()
+    };
+    let prefix = if done { "✓" } else { "•" };
+
+    div()
+        .px_3()
+        .py_1()
+        .rounded_full()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_xs()
+        .font_weight(if active {
+            gpui::FontWeight::BOLD
+        } else {
+            gpui::FontWeight::MEDIUM
+        })
+        .text_color(text_color)
+        .child(format!("{prefix} {num}. {label}"))
+}
+
+pub fn progress_bar(ratio: f32) -> Div {
+    let clamped = ratio.clamp(0.0, 1.0);
+    div()
+        .w_full()
+        .h(px(10.0))
+        .rounded_full()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(clamped))
+                .rounded_full()
+                .bg(theme::neon_button_gradient()),
+        )
+}
+
+pub fn status_badge_row(title: &str, detail: &str, ready: bool) -> Div {
+    div()
+        .p_2p5()
+        .rounded_lg()
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::border_subtle())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(theme::text_primary())
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(detail.to_string()),
+                ),
+        )
+        .child(pill(
+            if ready { "READY" } else { "PENDING" },
+            if ready {
+                theme::status_ok()
+            } else {
+                theme::status_warn()
+            },
+        ))
 }
 
 pub fn nav_tab<T: 'static>(
@@ -296,7 +609,7 @@ pub fn nav_tab<T: 'static>(
     let styled = if active {
         base.bg(theme::bg_elevated())
             .border_1()
-            .border_color(theme::border_neon())
+            .border_color(theme::border_cyan())
             .text_color(theme::text_primary())
     } else {
         base.text_color(theme::text_muted())
