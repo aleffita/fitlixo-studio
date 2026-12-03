@@ -3,6 +3,7 @@ pub mod darner_service;
 pub mod git_service;
 pub mod ipc_telemetry;
 pub mod package_validator;
+pub mod precompile_pipeline;
 pub mod provisioner;
 pub mod retro_compile;
 pub mod rig_doctor;

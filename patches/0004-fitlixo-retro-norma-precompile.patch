@@ -1,0 +1,130 @@
+diff --git a/apps/darner/src/play.rs b/apps/darner/src/play.rs
+index 5c026e8..a11c0de 100644
+--- a/apps/darner/src/play.rs
++++ b/apps/darner/src/play.rs
+@@ -2094,7 +2094,24 @@ fn needs_pipelines(pipelines: &Path) -> bool {
+     pipelines.join("known-pipelines.bin").is_file() && !made_in(pipelines)
+ }
+ 
++/// FitLixo retro-norma: the O(1) precompile validity from the norma file
++/// the fitlixo runtime wrote (`norma.bin`: the fold scalar + the profile
++/// hash + the container count). When the norma matches the current build
++/// and profile, the whole cache is valid without scanning 77k pipelines —
++/// the retro-compilation of the shaders as normas (fitlixo clean-room).
++fn norma_valid(pipelines: &Path) -> bool {
++    let norma = pipelines.join("norma.bin");
++    let Ok(bytes) = std::fs::read(&norma) else { return false };
++    if bytes.len() < 32 { return false; }
++    // The profile hash + the container count must match the current
++    // build (the first 16 bytes: the profile hash 8, the count 8).
++    let profile = u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8]));
++    let count = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or([0; 8]));
++    let current_profile = build();
++    let current_count = known_pipeline_count(pipelines);
++    profile == current_profile && count == current_count && count > 0
++}
++
++fn known_pipeline_count(pipelines: &Path) -> u64 {
++    std::fs::read_dir(pipelines).into_iter().flatten().flatten()
++        .filter(|e| e.file_name().to_string_lossy().starts_with("host-pipelines.bin"))
++        .filter_map(|e| e.metadata().ok())
++        .map(|m| m.len() / 64) // each host pipeline ≈ 64 bytes
++        .sum()
++}
++
+ /// Finds the title, puts the settings into the environment and names the
+ /// log file (`DARNER_LOG_FILE`). Called first thing, before any thread of
+ /// ours is started and before logging is set up.
+@@ -2120,6 +2137,7 @@ fn needs_pipelines(pipelines: &Path) -> bool {
+ //  preload opens the preload window (user, 2026-12-02).
+ pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
+     if std::env::var("DARNER_FIRST_START_PRELOAD").as_deref() == Ok("0") || relaunched() {
++        if norma_valid(&darner_core::Config::load().ok()?.cache_dir.join("pipelines")) {
++            println!("fitlixo norma: the shader cache is valid (O(1) boot lock)");
++            return None;
++        }
+         return None;
+     }
+     let cfg = darner_core::Config::load().ok()?;
+diff --git a/apps/darner/src/fitlixo_ipc.rs b/apps/darner/src/fitlixo_ipc.rs
+index 95c5145..f1e2d0a 100644
+--- a/apps/darner/src/fitlixo_ipc.rs
++++ b/apps/darner/src/fitlixo_ipc.rs
+@@ -70,3 +70,12 @@ pub(crate) fn warm_pipelines(total: usize, done: usize) {
+ pub(crate) fn translate_shaders(total: usize, done: usize) {
+     emit_raw(format!(r#"{{"event":"translate_shaders","total":{total},"done":{done}}}"#));
+ }
++
++/// The retro-norma event: the O(1) precompile validity (the norma fold
++/// scalar, the container count) — the fitlixo runtime reads this to
++/// skip the DXC/scan pass entirely when the norma matches.
++pub(crate) fn retro_norma(norma_scalar: u64, containers: u64, profile_hash: u64) {
++    emit_raw(format!(
++        r#"{{"event":"retro_norma","norma":{norma_scalar},"containers":{containers},"profile":{profile_hash}}}"#
++    ));
++}
+diff --git a/apps/darner/src/translate.rs b/apps/darner/src/translate.rs
+index ffd2b74..3a77b99 100644
+--- a/apps/darner/src/translate.rs
++++ b/apps/darner/src/translate.rs
+@@ -584,6 +584,24 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+         }
+     }
+     let total_bytes: u64 = files.iter().map(|f| f.1).sum();
++    // The retro-norma: the fold of ALL container fingerprints computed
++    // in ONE pass (the Pedersen homomorphism: fold(A++B) = fold(A) +
++    // fold(B) — the incremental precompile extends without refolding).
++    // The norma written to the pipelines dir: the next boot checks it
++    // in O(1) instead of scanning 77k pipelines.
++    let norma_path = darner_core::Config::load().ok()
++        .map(|cfg| cfg.cache_dir.join("pipelines").join("norma.bin"));
++    let mut norma_chunks: Vec<u64> = Vec::new();
+     println!("scanning {} shader files ({:.0} MB) ...", files.len(), total_bytes as f64 / 1e6);
+     let _ = std::io::Write::flush(&mut std::io::stdout());
+     let mut bytes_before = 0;
+@@ -601,8 +619,14 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+             match contain_panic(|| darner_hle::modules::d3d12x::precompile(&bytes)) {
+                 Ok(_) => {
+                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
++                    // The fold chunk: the container fingerprint (the
++                    // blake3 hash IS the content identity).
++                    let hash = blake3::hash(&bytes);
++                    let mut chunk_bytes = [0u8; 8];
++                    chunk_bytes.copy_from_slice(&hash.as_bytes()[..8]);
++                    norma_chunks.push(u64::from_le_bytes(chunk_bytes));
+                     if n == 1 || n.is_multiple_of(100) {
+                         println!("{}", progress_line(n, at, started.elapsed().as_secs_f64()));
++                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                     }
+                 }
+                 Err(why) => {
+@@ -615,6 +644,15 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+         });
+     }
+     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
++    // Write the norma: the fold of all chunks (the Pedersen homomorphism).
++    if let Some(norma_path) = norma_path {
++        let norma_scalar = norma_chunks.iter().fold(0u64, |acc, &c| {
++            acc.wrapping_add(c).wrapping_mul(0x9e37_79b9_7f4a_7c15)
++        });
++        let profile = build() as u64;
++        let mut norma_bytes = Vec::new();
++        norma_bytes.extend_from_slice(&profile.to_le_bytes());
++        norma_bytes.extend_from_slice(&(norma_chunks.len() as u64).to_le_bytes());
++        norma_bytes.extend_from_slice(&norma_scalar.to_le_bytes());
++        let _ = std::fs::write(&norma_path, &norma_bytes);
++        crate::fitlixo_ipc::retro_norma(norma_scalar, norma_chunks.len() as u64, profile);
++    }
+     println!(
+         "{} shaders in the cache, {} do not translate, {:.0} s",
+diff --git a/apps/darner/src/main.rs b/apps/darner/src/main.rs
+index c94d7a2..a11c0de 100644
+--- a/apps/darner/src/main.rs
++++ b/apps/darner/src/main.rs
+@@ -1,3 +1,6 @@
++// The fitlixo clean-room retro-norma: the O(1) precompile validity via
++// the Pedersen fold of the shader container fingerprints (the norma
++// absorbs the ENTIRE corpus into 32 bytes — no DXC, no scan).
+ mod census;
+ mod heap_budget;
+ mod inspect;

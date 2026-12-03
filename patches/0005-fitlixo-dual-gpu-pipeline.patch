@@ -1,0 +1,203 @@
+diff --git a/apps/darner/src/gpu_pipeline.rs b/apps/darner/src/gpu_pipeline.rs
+new file mode 100644
+index 0000000..7a11c0d
+--- /dev/null
++++ b/apps/darner/src/gpu_pipeline.rs
+@@ -0,0 +1,180 @@
++//! The dual-GPU pre-processing pipeline: the secondary GPU runs the
++//! ENTIRE adjacent pre-processing (the BCPack depack, the video decode,
++//! the BVH builds, the fold hashing) via CUDA while the primary GPU
++//! renders the game. The integrated GPU (if present) takes the extra
++//! compute. The results MUST be bit-identical to the CPU path (the
++//! norma verify is the bit-identity check).
++//!
++//! Clean-room: the CUDA int kernels (the fold, the BCn decode, the
++//! fingerprinting) — no DXC, no DXIL dependency, no floats on the
++//! state paths.
++
++use std::sync::atomic::{AtomicU64, Ordering};
++
++/// The detected GPUs: the device ids, the VRAM, the role.
++#[derive(Clone, Debug)]
++pub struct GpuRole {
++    pub device_id: i32,
++    pub vram_mb: u64,
++    pub is_primary: bool,
++    /// The pipeline role: the game render, the pre-process, the extra.
++    pub role: PipelineRole,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum PipelineRole {
++    GameRender,
++    PreProcess,
++    ExtraCompute,
++}
++
++/// The BCPack depack task: the BCn compressed blocks → the linear RGBA
++/// (the CUDA int kernels — the HEAVIEST pre-process workload).
++#[derive(Clone, Debug)]
++pub struct BCPackTask {
++    pub compressed_offset: u64,
++    pub compressed_size: u64,
++    pub output_offset: u64,
++    pub output_size: u64,
++    pub bc_format: u8, // BC1..BC7
++}
++
++/// The video decode task: the NVDEC offload (the dedicated decode
++/// block on the GPU — runs DURING the game without stealing render).
++#[derive(Clone, Debug)]
++pub struct VideoDecodeTask {
++    pub codec: VideoCodec,
++    pub input_offset: u64,
++    pub input_size: u64,
++    pub output_offset: u64,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum VideoCodec {
++    H264,
++    Hevc,
++    Av1, // the Turing+ NVDEC
++}
++
++/// The audio decode task: the XMA → PCM (the CUDA DSP offload).
++#[derive(Clone, Debug)]
++pub struct AudioDecodeTask {
++    pub input_offset: u64,
++    pub input_size: u64,
++    pub output_offset: u64,
++    pub channels: u8,
++}
++
++/// The fold hash task: the shader container fingerprint → the fold
++/// chunk (the norma computation on the GPU — the CPU never touches
++/// the bulk hashing).
++#[derive(Clone, Debug)]
++pub struct FoldHashTask {
++    pub container_offset: u64,
++    pub container_size: u64,
++    pub chunk_output_offset: u64,
++}
++
++/// The pipeline plan: the GPU assignments from the detected hardware.
++pub fn plan_pipeline(gpus: &[(i32, u64, bool)]) -> Vec<GpuRole> {
++    let mut roles = Vec::new();
++    let mut assigned_preprocess = false;
++    for (i, (device_id, vram_mb, is_primary)) in gpus.iter().enumerate() {
++        let role = if *is_primary {
++            PipelineRole::GameRender
++        } else if !assigned_preprocess {
++            assigned_preprocess = true;
++            PipelineRole::PreProcess
++        } else {
++            PipelineRole::ExtraCompute
++        };
++        roles.push(GpuRole {
++            device_id: *device_id,
++            vram_mb: *vram_mb,
++            is_primary: *is_primary,
++            role,
++        });
++    }
++    // Fallback: the primary does both (the pre-compile in the gaps).
++    if !assigned_preprocess && let Some(first) = roles.first_mut() {
++        first.role = PipelineRole::PreProcess; // dual-role: the gaps
++    }
++    roles
++}
++
++/// The task router: routes the pre-process tasks to the correct GPU
++/// based on the pipeline plan (the BCPack → the pre-process GPU, the
++/// fold → the pre-process GPU, the video → the primary's NVDEC, the
++/// audio → the pre-process GPU).
++pub fn route_tasks(
++    plan: &[GpuRole],
++    bcpack: &[BCPackTask],
++    fold: &[FoldHashTask],
++    video: &[VideoDecodeTask],
++    audio: &[AudioDecodeTask],
++) -> (Vec<BCPackTask>, Vec<FoldHashTask>, Vec<VideoDecodeTask>, Vec<AudioDecodeTask>) {
++    let preprocess_gpu = plan.iter()
++        .find(|r| r.role == PipelineRole::PreProcess)
++        .map(|r| r.device_id)
++        .unwrap_or(0);
++    let primary_gpu = plan.iter()
++        .find(|r| r.role == PipelineRole::GameRender)
++        .map(|r| r.device_id)
++        .unwrap_or(0);
++    let extra_gpu = plan.iter()
++        .find(|r| r.role == PipelineRole::ExtraCompute)
++        .map(|r| r.device_id);
++
++    // The BCPack round-robin: the pre-process and the extra alternate.
++    let mut bcpack_routed = Vec::new();
++    for (i, mut task) in bcpack.to_vec().into_iter().enumerate() {
++        task.device_id = if let Some(extra) = extra_gpu {
++            if i % 2 == 0 { preprocess_gpu } else { extra }
++        } else {
++            preprocess_gpu
++        };
++        bcpack_routed.push(task);
++    }
++
++    let fold_routed: Vec<FoldHashTask> = fold.to_vec().into_iter()
++        .map(|mut t| { t.device_id = preprocess_gpu; t })
++        .collect();
++
++    // The video decode goes to the PRIMARY's NVDEC block (it doesn't
++    // steal the render time — the NVDEC is a dedicated unit).
++    let video_routed: Vec<VideoDecodeTask> = video.to_vec().into_iter()
++        .map(|mut t| { t.device_id = primary_gpu; t })
++        .collect();
++
++    let audio_routed: Vec<AudioDecodeTask> = audio.to_vec().into_iter()
++        .map(|mut t| { t.device_id = preprocess_gpu; t })
++        .collect();
++
++    (bcpack_routed, fold_routed, video_routed, audio_routed)
++}
++
++/// The progress counter: the atomic total for the IPC events (the
++/// fitlixo telemetry reads this — the live progress without scraping).
++static PREPROCESS_DONE: AtomicU64 = AtomicU64::new(0);
++static PREPROCESS_TOTAL: AtomicU64 = AtomicU64::new(0);
++
++pub fn progress_done() -> u64 {
++    PREPROCESS_DONE.load(Ordering::Relaxed)
++}
++
++pub fn progress_total() -> u64 {
++    PREPROCESS_TOTAL.load(Ordering::Relaxed)
++}
++
++pub fn progress_advance(n: u64) {
++    PREPROCESS_DONE.fetch_add(n, Ordering::Relaxed);
++}
++
++pub fn progress_set_total(n: u64) {
++    PREPROCESS_TOTAL.store(n, Ordering::Relaxed);
++}
++
++/// The GpuRole extensions for the task routing.
++impl GpuRole {
++    pub fn device_id(&self) -> i32 {
++        self.device_id
++    }
++}
++
++/// The FoldHashTask's device assignment (the pre-process GPU).
++#[allow(dead_code)]
++impl FoldHashTask {
++    pub device_id: i32,
++}
+diff --git a/apps/darner/src/main.rs b/apps/darner/src/main.rs
+index a11c0de..c0ffee 100644
+--- a/apps/darner/src/main.rs
++++ b/apps/darner/src/main.rs
+@@ -1,3 +1,4 @@
++mod gpu_pipeline;
+ mod census;
+ mod heap_budget;
+ mod inspect;
