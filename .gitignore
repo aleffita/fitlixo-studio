@@ -1,0 +1,21 @@
+# Build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Private keys & certificates (NEVER commit private keys)
+*.pfx
+*.p12
+*.key
+*.pem.key
+*.pass
+.fitlixo-pki/
+
+# Local runtime & user state
+*.log
+*.crash.log
+fitlixo.lock.json
+prep-manifest.json
+.env
+.DS_Store
+Thumbs.db
