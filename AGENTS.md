@@ -6,33 +6,31 @@ The fitlixo-studio runtime launcher + configuration studio: the retro-compilatio
 
 ## The Vendor Pipeline (the learned discipline)
 
-The launcher NEVER compiles the Darner exe. The compilation is the
-PIPELINE's job (the CI release workflow OR the local build script that
-mirrors it deterministically).
+The launcher NEVER compiles the Darner exe. The BUILD SYSTEM produces
+the patched Darner exe deterministically — locally OR in CI. The
+launcher at runtime uses ONE of two sources, NEVER a fuzzy mix:
 
-**The CI release pipeline** (`.github/workflows/release.yml`):
-1. Builds the launcher (fitlixo-studio.exe)
-2. Uses the launcher's CLI commands (--extract-blob, --seal-blob,
-   --wrap-blob-layer) to: extract the Darner source blob, apply the
-   patch stack, build the patched Darner via Cargo, seal it, and
-   wrap it with the keychain
-3. Packages everything into the release artifacts
+1. **The CI release artifact** (`darner-patched.flx` from the GitHub
+   Releases): the CI pipeline builds the patched Darner, seals it
+   with AES-256-GCM + RSA, and publishes it. The launcher downloads
+   and decrypts it via `darner_service.rs`.
 
-**The LOCAL build script** (`scripts/build-local-release.ps1`):
-Mirrors the CI release pipeline EXACTLY — the same steps, the same
-CLI commands, the same output. One command produces the local release:
-```powershell
-.\scripts\build-local-release.ps1
-```
-The output: `dist/fitlixo-studio.exe` + `dist/darner-patched.flx` (the
-encrypted patched runtime). The launcher uses the encrypted artifact
-via `darner_service.rs` (the download & decrypt path) — the wizard
-Step 5 deploys it to `bin_dir`.
+2. **The BUNDLED artifact** (`dist/darner-patched.flx` from the local
+   build): the local build script (`scripts/build-local-release.ps1`)
+   mirrors the CI pipeline EXACTLY — extracts the source blob, applies
+   the patches, builds the patched Darner via Cargo, seals it, wraps
+   it with the keychain. The launcher uses the bundled artifact
+   directly (no download needed).
 
-**The provisioner** (`provision_source_and_patches`): the RUNTIME stage
-— when the user runs Step 5, it downloads/decrypts the pre-built
-artifact OR compiles from the source (the "compile locally" option).
-The provisioner is the DEPLOYMENT path, not the BUILD path.
+**The build system produces BOTH the launcher exe AND the patched
+Darner artifact.** They ship together. The launcher at runtime picks
+whichever is available: the downloaded release artifact OR the bundled
+one. There is no "compile at runtime" path — the compilation is AOT
+(at the build system stage), never JIT (at the launcher runtime).
+
+**The build script** (`scripts/build-local-release.ps1`): mirrors the
+CI release pipeline deterministically — the same steps, the same CLI
+commands, the same output. One command produces the local release.
 
 **The retro_compile.rs**: the SERVICE layer — validates the norma,
 plans the GPU split, reports the DXC eliminations. It runs in the
