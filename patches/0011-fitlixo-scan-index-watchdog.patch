@@ -1,0 +1,435 @@
+diff --git a/apps/darner/src/main.rs b/apps/darner/src/main.rs
+index 99eec4f..1aab08a 100644
+--- a/apps/darner/src/main.rs
++++ b/apps/darner/src/main.rs
+@@ -14,6 +14,7 @@ mod preload_ui;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod replay;
+ mod run;
++mod scanindex;
+ mod shader;
+ mod translate;
+ #[cfg(windows)]
+@@ -805,6 +806,11 @@ fn main() -> Result<()> {
+             }
+             let preload_started = std::time::Instant::now();
+             play::explain_preload();
++            // The host device exists BEFORE the scan: the pass's first cache
++            // miss needs it, and a device creation against a sleeping display
++            // would block the whole pass until the machine wakes (the 3-hour
++            // stall of the 2026-12-03 run).
++            darner_hle::modules::d3d12x::prepare_host();
+             translate::precompile(paths, jobs)?;
+             let recorded = warm::used_pipelines_recorded()?;
+             let used = preload_used(used, all, recorded);
+diff --git a/apps/darner/src/scanindex.rs b/apps/darner/src/scanindex.rs
+new file mode 100644
+index 0000000..f918baa
+--- /dev/null
++++ b/apps/darner/src/scanindex.rs
+@@ -0,0 +1,198 @@
++//! The **scan index**: the precompile's incremental memory.
++//!
++//! Every preload re-read the title's whole tree — tens of gigabytes off the
++//! origin disk — to find the same shader containers the last preload found.
++//! That is the old machine: the work is not the translating (the cache
++//! serves it), it is the re-reading.
++//!
++//! The index closes it: a complete, failure-free translate pass records the
++//! **fingerprint of the file universe** (every scanned file's path, size and
++//! modification time, order-independent) and the **fold chunks** of every
++//! container it translated. The next preload computes the same fingerprint
++//! from metadata alone (no file reads); when it matches, the container
++//! universe is bit-for-bit the one already translated — the shader cache
++//! already holds every translation — so the pass rewrites the norma from the
++//! stored chunks and goes straight to the pipeline warm. The index lives in
++//! the cache's pipelines folder, so clearing the cache kills it with the
++//! translations it certifies.
++//!
++//! Integrity: the payload is blake3-tagged; a damaged file is a miss (the
++//! full pass runs, as today). `DARNER_FORCE_PRELOAD=1` ignores it.
++
++use std::io::Write;
++use std::path::{Path, PathBuf};
++
++const MAGIC: &[u8; 8] = b"FLXSIDX1";
++
++/// One scanned file's identity, as the fingerprint hashes it.
++pub struct ScannedFile {
++    pub path: String,
++    pub len: u64,
++    pub modified_secs: u64,
++}
++
++/// The file-universe fingerprint: order-independent, over every scanned
++/// file's path, size and mtime. Two walks of the same tree agree; a changed,
++/// added or removed file changes it.
++pub fn fingerprint(files: &[(String, u64, u64)]) -> u64 {
++    // Order-independent: each file's line hashes into an XOR-accumulated
++    // fold (a per-file hash combined commutatively), so walk order cannot
++    // change the value.
++    let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
++    for (path, len, mtime) in files {
++        let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
++        for b in path.as_bytes() {
++            h = (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
++        }
++        h = (h ^ len).wrapping_mul(0x100_0000_01b3);
++        h = (h ^ mtime).wrapping_mul(0x100_0000_01b3);
++        h ^= h >> 33;
++        acc = acc.wrapping_add(h); // commutative combine
++    }
++    acc | 1
++}
++
++/// A written index.
++pub struct Index {
++    pub fingerprint: u64,
++    /// The norma fold chunks of every container the pass translated,
++    /// in first-seen order (the fold is commutative-order stable: the fold
++    /// mixes by wrapping add + multiply, so the STORED ORDER is the norm —
++    /// the same order the live pass would produce).
++    pub chunks: Vec<u64>,
++}
++
++/// Load the index for `fingerprint`. `None`: absent, damaged, or for another
++/// file universe.
++pub fn load(dir: &Path, fingerprint: u64) -> Option<Index> {
++    let bytes = std::fs::read(index_path(dir)).ok()?;
++    if bytes.len() < 8 + 8 + 8 + 4 + 32 {
++        return None;
++    }
++    if &bytes[..8] != MAGIC {
++        return None;
++    }
++    if u64::from_le_bytes(bytes[8..16].try_into().ok()?) != fingerprint {
++        return None;
++    }
++    // The digest covers everything before it: any damage is a miss.
++    let digest_pos = bytes.len() - 32;
++    if blake3::hash(&bytes[..digest_pos]).as_bytes() != &bytes[digest_pos..] {
++        return None;
++    }
++    let count = usize::try_from(u64::from_le_bytes(bytes[16..24].try_into().ok()?)).ok()?;
++    let chunks_end = 24 + count * 8;
++    if bytes.len() < chunks_end + 4 + 32 {
++        return None;
++    }
++    // A pass with failures never earns the fast path: the retries must run.
++    if u32::from_le_bytes(bytes[chunks_end..chunks_end + 4].try_into().ok()?) != 0 {
++        return None;
++    }
++    let chunks = bytes[24..chunks_end]
++        .chunks_exact(8)
++        .map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")))
++        .collect();
++    Some(Index {
++        fingerprint,
++        chunks,
++    })
++}
++
++/// Write the index for a completed, failure-free pass.
++pub fn store(dir: &Path, fingerprint: u64, chunks: &[u64]) {
++    let mut out = Vec::new();
++    out.extend_from_slice(MAGIC);
++    out.extend_from_slice(&fingerprint.to_le_bytes());
++    out.extend_from_slice(&(chunks.len() as u64).to_le_bytes());
++    for c in chunks {
++        out.extend_from_slice(&c.to_le_bytes());
++    }
++    out.extend_from_slice(&0u32.to_le_bytes()); // failed: none
++    out.extend_from_slice(blake3::hash(&out).as_bytes());
++    let path = index_path(dir);
++    if let Some(parent) = path.parent() {
++        let _ = std::fs::create_dir_all(parent);
++    }
++    let tmp = path.with_extension("bin.tmp");
++    if let Ok(mut f) = std::fs::File::create(&tmp) {
++        if f.write_all(&out).is_ok() {
++            let _ = f.sync_all();
++            let _ = std::fs::rename(&tmp, &path);
++        }
++    }
++}
++
++fn index_path(dir: &Path) -> PathBuf {
++    dir.join("scan-index.bin")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn files() -> Vec<(String, u64, u64)> {
++        vec![
++            ("a.exe".to_string(), 1000, 111),
++            ("b.rpf".to_string(), 2000, 222),
++        ]
++    }
++
++    #[test]
++    fn the_fingerprint_is_order_independent() {
++        let mut a = files();
++        let mut b = files();
++        b.reverse();
++        assert_eq!(fingerprint(&a), fingerprint(&b));
++        a.push(("c.dll".to_string(), 3, 3));
++        assert_ne!(fingerprint(&a), fingerprint(&b));
++    }
++
++    #[test]
++    fn a_changed_mtime_or_size_changes_the_fingerprint() {
++        let base = files();
++        let mut mtime = base.clone();
++        mtime[0].2 += 1;
++        assert_ne!(fingerprint(&base), fingerprint(&mtime));
++        let mut size = base.clone();
++        size[1].1 += 1;
++        assert_ne!(fingerprint(&base), fingerprint(&size));
++    }
++
++    #[test]
++    fn store_then_load_round_trips_and_rejects_a_foreign_fingerprint() {
++        let dir = std::env::temp_dir().join(format!("fitlixo-sidx-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        let fp = fingerprint(&files());
++        store(&dir, fp, &[7, 9, 13]);
++        let idx = load(&dir, fp).expect("index loads");
++        assert_eq!(idx.chunks, vec![7, 9, 13]);
++        assert!(load(&dir, fp + 1).is_none());
++        // Damage: a flipped byte is a miss.
++        let p = dir.join("scan-index.bin");
++        let mut raw = std::fs::read(&p).unwrap();
++        raw[20] ^= 0xFF;
++        std::fs::write(&p, &raw).unwrap();
++        assert!(load(&dir, fp).is_none());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn an_index_with_failures_is_not_served() {
++        let dir = std::env::temp_dir().join(format!("fitlixo-sidx2-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        let fp = fingerprint(&files());
++        // Store manually with failed != 0.
++        let mut out = Vec::new();
++        out.extend_from_slice(MAGIC);
++        out.extend_from_slice(&fp.to_le_bytes());
++        out.extend_from_slice(&1u64.to_le_bytes());
++        out.extend_from_slice(&7u64.to_le_bytes());
++        out.extend_from_slice(&3u32.to_le_bytes()); // failed: 3
++        out.extend_from_slice(blake3::hash(&out).as_bytes());
++        let _ = std::fs::create_dir_all(&dir);
++        std::fs::write(dir.join("scan-index.bin"), &out).unwrap();
++        assert!(load(&dir, fp).is_none());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/apps/darner/src/translate.rs b/apps/darner/src/translate.rs
+index 83b26e7..9d255fe 100644
+--- a/apps/darner/src/translate.rs
++++ b/apps/darner/src/translate.rs
+@@ -587,18 +587,108 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+     crate::fitlixo_ipc::preload_scan(files.len(), total_bytes);
+     println!("scanning {} shader files ({:.0} MB) ...", files.len(), total_bytes as f64 / 1e6);
+     let _ = std::io::Write::flush(&mut std::io::stdout());
+-    // The retro-norma: every container's fingerprint folded into ONE scalar
+-    // (the Pedersen homomorphism: fold(A++B) = fold(A) + fold(B) — a later
+-    // incremental precompile extends it without re-folding the corpus). It is
+-    // written when the pass ends and read by `preload_needed` (O(1)).
+-    let norma_path = darner_core::Config::load().ok()
+-        .map(|cfg| cfg.cache_dir.join("pipelines").join("norma.bin"));
++    // The scan index (the incremental precompile): when the file universe is
++    // bit-for-bit the one a complete, failure-free pass already translated,
++    // every container's translation is in the shader cache — the pass
++    // rewrites the norma from the stored chunks and goes straight to the
++    // pipeline warm, without re-reading a byte of the title's tree. The
++    // index lives beside the norma in the cache's pipelines folder, so
++    // clearing the cache kills the certification with the translations.
++    // `DARNER_FORCE_PRELOAD=1` re-runs the full pass regardless.
++    let index_dir = darner_core::Config::load().ok()
++        .map(|cfg| cfg.cache_dir.join("pipelines"));
++    let forced = std::env::var_os("DARNER_FORCE_PRELOAD").is_some_and(|v| v == "1");
++    if let (Some(index_dir), false) = (index_dir.as_ref(), forced) {
++        let metas: Vec<(String, u64, u64)> = files
++            .iter()
++            .filter_map(|(path, len)| {
++                std::fs::metadata(path).ok().and_then(|m| {
++                    m.modified().ok().and_then(|t| {
++                        t.duration_since(std::time::UNIX_EPOCH)
++                            .ok()
++                            .map(|d| (path.display().to_string(), *len, d.as_secs()))
++                    })
++                })
++            })
++            .collect();
++        let fp = crate::scanindex::fingerprint(&metas);
++        if let Some(index) = crate::scanindex::load(index_dir, fp) {
++            let chunks = index.chunks;
++            let norma_scalar = chunks.iter().fold(0u64, |acc, &c| {
++                acc.wrapping_add(c).wrapping_mul(0x9e37_79b9_7f4a_7c15)
++            });
++            let profile = 0u64;
++            let mut norma_bytes = Vec::new();
++            norma_bytes.extend_from_slice(&profile.to_le_bytes());
++            norma_bytes.extend_from_slice(&(chunks.len() as u64).to_le_bytes());
++            norma_bytes.extend_from_slice(&norma_scalar.to_le_bytes());
++            let _ = std::fs::write(index_dir.join("norma.bin"), &norma_bytes);
++            crate::fitlixo_ipc::retro_norma(norma_scalar, chunks.len() as u64, profile);
++            println!(
++                "fitlixo scan index: {} containers certified for this file universe — no re-read",
++                chunks.len()
++            );
++            let _ = std::io::Write::flush(&mut std::io::stdout());
++            return Ok(());
++        }
++    }
++    let norma_path = index_dir.as_ref().map(|dir| dir.join("norma.bin"));
+     let norma_chunks = Mutex::new(Vec::new());
+     let mut bytes_before = 0;
++    // The watchdog: ONE thread; a file whose read+translate runs past 30 s
++    // gets NAMED (once, then every minute) — a stall is never anonymous
++    // again. The loop stamps the current file before each read.
++    const WATCH_SLOW_SECS: u64 = 30;
++    const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
++    static WATCH_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    static WATCH_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let watch_name = std::sync::Arc::new(Mutex::new(String::new()));
++    let watch_len = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
++    let watch_name_thread = std::sync::Arc::clone(&watch_name);
++    let watch_len_thread = std::sync::Arc::clone(&watch_len);
++    let watch_handle = std::thread::spawn(move || loop {
++        std::thread::sleep(WATCH_EVERY);
++        if WATCH_STOP.load(std::sync::atomic::Ordering::Relaxed) {
++            break;
++        }
++        let start_ms = WATCH_START.load(std::sync::atomic::Ordering::Relaxed);
++        if start_ms == 0 {
++            continue;
++        }
++        let now_ms = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|d| d.as_millis() as u64)
++            .unwrap_or(0);
++        let waited = now_ms.saturating_sub(start_ms);
++        if waited < WATCH_SLOW_SECS * 1000 {
++            continue;
++        }
++        let (name, len) = (
++            watch_name_thread.lock().unwrap_or_else(|e| e.into_inner()).clone(),
++            watch_len_thread.load(std::sync::atomic::Ordering::Relaxed),
++        );
++        println!(
++            "still working on {} ({} MB) after {:.0} s",
++            name,
++            len / 1_000_000,
++            waited as f64 / 1e3
++        );
++        let _ = std::io::Write::flush(&mut std::io::stdout());
++    });
+     for (index, (path, len)) in files.iter().enumerate() {
+         let at = (index + 1, files.len(), bytes_before, total_bytes);
+         bytes_before += len;
++        WATCH_START.store(
++            std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .map(|d| d.as_millis() as u64)
++                .unwrap_or(0),
++            std::sync::atomic::Ordering::Relaxed,
++        );
++        *watch_name.lock().unwrap_or_else(|e| e.into_inner()) = path.display().to_string();
++        watch_len.store(*len, std::sync::atomic::Ordering::Relaxed);
+         let Ok(data) = std::fs::read(path) else {
++            WATCH_START.store(0, std::sync::atomic::Ordering::Relaxed);
+             continue;
+         };
+         let jobs = sources(&data);
+@@ -637,8 +727,35 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+             }
+         });
+     }
++    WATCH_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
++    let _ = watch_handle.join();
+     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+     let failed_total: usize = failed.values().map(|f| f.0).sum();
++    // The scan index earns its keep only from a failure-free pass: with
++    // failures the next run re-runs everything (the retries must run).
++    if failed_total == 0
++        && let Some(index_dir) = index_dir.as_ref()
++    {
++        let chunks = lock(&norma_chunks).clone();
++        let metas: Vec<(String, u64, u64)> = files
++            .iter()
++            .filter_map(|(path, len)| {
++                std::fs::metadata(path).ok().and_then(|m| {
++                    m.modified().ok().and_then(|t| {
++                        t.duration_since(std::time::UNIX_EPOCH)
++                            .ok()
++                            .map(|d| (path.display().to_string(), *len, d.as_secs()))
++                    })
++                })
++            })
++            .collect();
++        crate::scanindex::store(index_dir, crate::scanindex::fingerprint(&metas), &chunks);
++        println!(
++            "fitlixo scan index: written for {} containers (the next preload skips the re-read)",
++            chunks.len()
++        );
++        let _ = std::io::Write::flush(&mut std::io::stdout());
++    }
+     // Write the norma: the fold of all chunks. The profile hash stays 0 — the
+     // norma is content-bound by the chunks themselves (the translator identity
+     // already keys the cache, and the norma rides beside it).
+diff --git a/crates/darner-gpu/src/host.rs b/crates/darner-gpu/src/host.rs
+index 444a43e..21285a8 100644
+--- a/crates/darner-gpu/src/host.rs
++++ b/crates/darner-gpu/src/host.rs
+@@ -1707,6 +1707,15 @@ fn private_bytes() -> u64 {
+ static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
+ 
+ /// Sets what a host GPU failure does (the runtime's crash report).
++/// Creates the host device NOW, or reports why it cannot (`None` in the
++/// error's place means it is there). The preload calls it before its scan:
++/// the pass's first cache miss needs the device, and a device creation
++/// against a sleeping display would block the whole pass until the machine
++/// wakes.
++pub fn prepare() {
++    let _ = host();
++}
++
+ pub fn on_failure(report: fn(&str) -> !) {
+     let _ = ON_FAILURE.set(report);
+ }
+diff --git a/crates/darner-gpu/src/lib.rs b/crates/darner-gpu/src/lib.rs
+index d3830a2..eecba16 100644
+--- a/crates/darner-gpu/src/lib.rs
++++ b/crates/darner-gpu/src/lib.rs
+@@ -87,6 +87,8 @@ pub mod heap_hooks;
+ #[cfg(windows)]
+ mod host;
+ #[cfg(windows)]
++pub use host::prepare as prepare_host;
++#[cfg(windows)]
+ pub use host::{settings_pad_capture, settings_pad_key};
+ /// Controller access to the in-process settings menu.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+diff --git a/crates/darner-hle/src/modules/d3d12x.rs b/crates/darner-hle/src/modules/d3d12x.rs
+index 435e5df..ce336d8 100644
+--- a/crates/darner-hle/src/modules/d3d12x.rs
++++ b/crates/darner-hle/src/modules/d3d12x.rs
+@@ -210,6 +210,14 @@ pub fn use_texture_repack(dir: std::path::PathBuf) {
+     let _ = dir;
+ }
+ 
++/// Creates the host device NOW (the preload's first cache miss needs it; a
++/// device creation against a sleeping display would block the pass until
++/// the machine wakes).
++pub fn prepare_host() {
++    #[cfg(windows)]
++    darner_gpu::prepare_host();
++}
++
+ pub(crate) fn module() -> HleModule {
+     let function = |name, address: *const ()| HleExport {
+         name,
