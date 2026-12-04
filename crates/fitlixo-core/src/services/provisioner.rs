@@ -90,6 +90,115 @@ pub fn runtime_temp_dir(lock: &FitLixoLockfile) -> PathBuf {
     lock.runtime_root().join("tmp")
 }
 
+/// The dev-privileged build's marker (the local-release script stamps it;
+/// CI builds have none) and the local bundle's paths, from the lockfile.
+pub fn local_bundle_paths(lock: &FitLixoLockfile) -> (PathBuf, PathBuf, PathBuf, bool) {
+    let dist_dir = lock
+        .build_cache_dir
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("dist");
+    let marker = dist_dir.join("build-marker.json");
+    (
+        dist_dir.join("darner-patched.flx"),
+        dist_dir.join("fitlixo-master.local.json"),
+        dist_dir.join("keychain.local.json"),
+        marker.exists(),
+    )
+}
+
+/// Decrypt the bundled local runtime artifact and deploy it over the
+/// darner bin (`darner.exe`), returning the destination. `Ok(None)`: no
+/// privileged build / no bundle / certs missing (the caller falls back to
+/// the remote or refuses with its own message). This is the deploy the
+/// wizard's step runs; the self-healing path reuses it when the deployed
+/// runtime predates the config contract.
+pub fn deploy_local_bundle(
+    lock: &FitLixoLockfile,
+    use_local_artifact: bool,
+    log: &mut dyn FnMut(String),
+) -> Result<Option<PathBuf>, String> {
+    let (bundle, master, keychain, marker) = local_bundle_paths(lock);
+    if !marker || !use_local_artifact {
+        return Ok(None);
+    }
+    if !bundle.exists() || !keychain.exists() || !master.exists() {
+        log("[!] Local bundle or its certs are missing — nothing to deploy.".to_string());
+        return Ok(None);
+    }
+    let dest_dir = lock.darner.darner_dir.clone();
+    let _ = std::fs::create_dir_all(&dest_dir);
+    let dest_exe = dest_dir.join("darner.exe");
+    let bundle_bytes = std::fs::read(&bundle).map_err(|e| format!("Cannot read local bundle: {e}"))?;
+    match crate::domain::encrypted_blob::decrypt_blob_with_local_chain(
+        &bundle_bytes,
+        &master,
+        &keychain,
+    ) {
+        Ok(decrypted) => {
+            std::fs::write(&dest_exe, &decrypted).map_err(|e| e.to_string())?;
+            log(format!(
+                "[+] Local bundled runtime deployed -> {}",
+                dest_exe.display()
+            ));
+            Ok(Some(dest_exe))
+        }
+        Err(e) => {
+            log(format!("[!] Local bundle decrypt failed: {e}"));
+            Err(format!("Local bundle decrypt failed: {e}"))
+        }
+    }
+}
+
+/// The runtime must understand the config artifact contract before any
+/// spawn: the probe asks `--version` with a probe artifact set and looks
+/// for the sentinel. A stale runtime is DEPLOYED OVER from the bundled
+/// artifact when this is the dev-privileged build (self-healing); with
+/// nothing to deploy from, the caller gets the deploy instruction.
+pub fn ensure_runtime_contract(
+    lock: &FitLixoLockfile,
+    use_local_artifact: bool,
+    log: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    let exe = lock
+        .darner
+        .darner_exe_path
+        .clone()
+        .unwrap_or_else(|| lock.darner.darner_dir.join("darner.exe"));
+    if darner_service::probe_config_contract(&exe) {
+        return Ok(());
+    }
+    if !exe.exists() {
+        return Err(format!(
+            "Runtime executable not found at {} — run the deploy step.",
+            exe.display()
+        ));
+    }
+    log(format!(
+        "[!] The deployed runtime at {} predates the config contract — refreshing from the bundled artifact.",
+        exe.display()
+    ));
+    match deploy_local_bundle(lock, use_local_artifact, log) {
+        Ok(Some(_)) => {
+            if darner_service::probe_config_contract(&exe) {
+                log("[+] Runtime refreshed; the config contract is understood.".to_string());
+                Ok(())
+            } else {
+                Err(
+                    "The refreshed runtime still does not understand the config artifact — \
+                     rebuild the local release (scripts/build-local-release.ps1)."
+                        .to_string(),
+                )
+            }
+        }
+        _ => Err(format!(
+            "The deployed runtime at {} predates the config contract — \
+             run the deploy step (the wizard's provision) to refresh it.",
+            exe.display()
+        )),
+    }
+}
+
 pub fn inspect_dependencies(lock: &FitLixoLockfile) -> DependencyStatus {
     let darner_exe_path = lock
         .darner
@@ -513,20 +622,8 @@ pub fn provision_full_stack(
         // release from the build script). The CI/CD pipeline builds
         // DON'T have this marker — the Remote is the only option and
         // the selector doesn't appear in the wizard.
-        let marker_path = lock
-            .build_cache_dir
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("dist")
-            .join("build-marker.json");
-        let is_privileged_build = marker_path.exists() && use_local_artifact;
-
-        let dist_dir = lock
-            .build_cache_dir
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("dist");
-        let local_bundle = dist_dir.join("darner-patched.flx");
+        let (_, _, _, marker_there) = local_bundle_paths(lock);
+        let is_privileged_build = marker_there && use_local_artifact;
 
         let existing_exe = if is_privileged_build {
             // The dev-privileged build: the user selects local or remote
@@ -534,41 +631,19 @@ pub fn provision_full_stack(
             let use_local = match lock.darner.runtime_artifact_source {
                 crate::domain::lockfile::RuntimeArtifactSource::Local => true,
                 crate::domain::lockfile::RuntimeArtifactSource::Remote => false,
-                crate::domain::lockfile::RuntimeArtifactSource::Auto => local_bundle.exists(),
+                crate::domain::lockfile::RuntimeArtifactSource::Auto => {
+                    local_bundle_paths(lock).0.exists()
+                }
             };
 
-            if use_local && local_bundle.exists() {
-                let dest_dir = lock.darner.darner_dir.clone();
-                let _ = std::fs::create_dir_all(&dest_dir);
-                let dest_exe = dest_dir.join("darner.exe");
-                let keychain = dist_dir.join("keychain.local.json");
-                let master = dist_dir.join("fitlixo-master.local.json");
-                if keychain.exists() && master.exists() {
-                    let bundle_bytes = std::fs::read(&local_bundle)
-                        .map_err(|e| format!("Cannot read local bundle: {e}"))?;
-                    match crate::domain::encrypted_blob::decrypt_blob_with_local_chain(
-                        &bundle_bytes,
-                        &master,
-                        &keychain,
-                    ) {
-                        Ok(decrypted) => {
-                            let _ = std::fs::write(&dest_exe, &decrypted);
-                            log(format!(
-                                "[+] Local bundled runtime deployed -> {}",
-                                dest_exe.display()
-                            ));
-                            Some(dest_exe.clone())
-                        }
-                        Err(e) => {
-                            log(format!(
-                                "[!] Local bundle decrypt failed: {e} — falling back to remote."
-                            ));
-                            None
-                        }
+            if use_local {
+                match deploy_local_bundle(lock, true, log) {
+                    Ok(Some(dest)) => Some(dest),
+                    Ok(None) => None,
+                    Err(_) => {
+                        log("[!] Falling back to remote.".to_string());
+                        None
                     }
-                } else {
-                    log("[!] Local bundle certs missing — falling back to remote.".to_string());
-                    None
                 }
             } else {
                 None

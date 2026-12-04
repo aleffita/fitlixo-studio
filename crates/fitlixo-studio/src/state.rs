@@ -795,6 +795,29 @@ impl AppState {
                 return;
             }
         }
+        // The deployed runtime must understand the config artifact (the
+        // sentinel probe); a stale one is refreshed from the bundled artifact
+        // (self-healing) or the spawn is refused with the deploy instruction.
+        let use_local = self.runtime_artifact_source == crate::i18n::ArtifactSourceUi::Local;
+        {
+            let mut contract_logs = Vec::new();
+            let mut log_fn = |line: String| {
+                contract_logs.push(line);
+            };
+            let contract = provisioner::ensure_runtime_contract(&self.lockfile, use_local, &mut log_fn);
+            for line in contract_logs {
+                self.push_log(line);
+            }
+            if let Err(e) = contract {
+                self.push_log(format!("[-] {e}"));
+                self.busy = false;
+                self.operation_started_at = None;
+                let _ = self.tx.send(BgEvent::TaskFinished(format!(
+                    "[-] Shader preparation failed: {e}"
+                )));
+                return;
+            }
+        }
 
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
@@ -945,7 +968,25 @@ impl AppState {
                 return;
             }
         };
+        // The deployed runtime must understand the artifact (the sentinel
+        // probe); a stale one is refreshed from the bundled artifact.
+        let use_local = self.runtime_artifact_source == crate::i18n::ArtifactSourceUi::Local;
+        {
+            let mut contract_logs = Vec::new();
+            let mut log_fn = |line: String| {
+                contract_logs.push(line);
+            };
+            let contract = provisioner::ensure_runtime_contract(&self.lockfile, use_local, &mut log_fn);
+            for line in contract_logs {
+                self.push_log(line);
+            }
+            if let Err(e) = contract {
+                self.push_log(format!("[-] {e}"));
+                return;
+            }
+        }
         let darner_home = resolve_darner_home(&self.lockfile);
+        self.push_log(format!("[*] Launching with config artifact: {}", config_path.display()));
         let prompts_override = self.f1_settings.get("DARNER_PROMPTS").to_string();
         let skip_precompile = self.boot_certified && !dry_run;
         let runtime = self.lockfile.active_runtime;

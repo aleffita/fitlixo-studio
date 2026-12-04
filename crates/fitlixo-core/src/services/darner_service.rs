@@ -48,6 +48,55 @@ pub fn check_darner_status(darner_exe: &Path) -> DarnerSdkStatus {
     }
 }
 
+/// The sentinel line the patched runtime (config contract, patch 0006)
+/// prints once its bridge materializes the `[fitlixo]` block.
+pub const CONFIG_CONTRACT_SENTINEL: &str = "fitlixo config:";
+
+/// Whether the deployed runtime understands the config artifact contract:
+/// the probe writes a minimal `[fitlixo]` artifact to a temp file, runs
+/// `--version` with `DARNER_CONFIG` pointing at it, and looks for the
+/// sentinel on stdout. A runtime older than the contract fails the parse
+/// (`unknown field 'fitlixo'`) or prints nothing — either way `false`, and
+/// the caller refuses with the deploy instruction instead of a cryptic
+/// mid-preload error. Missing exe / spawn failure: `false`.
+pub fn probe_config_contract(darner_exe: &Path) -> bool {
+    if !darner_exe.exists() {
+        return false;
+    }
+    let probe_dir = std::env::temp_dir().join(format!(
+        "fitlixo-contract-probe-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&probe_dir);
+    let probe_cfg = probe_dir.join("darner.toml");
+    let written = std::fs::write(
+        &probe_cfg,
+        concat!(
+            "[paths]\n",
+            "cache_dir = \"./cache\"\n",
+            "data_dir = \"./data\"\n",
+            "\n[fitlixo]\n",
+            "\n[fitlixo.extra]\n",
+            "DARNER_CONTRACT_PROBE = \"1\"\n",
+        ),
+    );
+    if written.is_err() {
+        return false;
+    }
+    let out = std::process::Command::new(darner_exe)
+        .arg("--version")
+        .env("DARNER_CONFIG", &probe_cfg)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let _ = std::fs::remove_file(&probe_cfg);
+    let _ = std::fs::remove_dir(&probe_dir);
+    let Ok(out) = out else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout).contains(CONFIG_CONTRACT_SENTINEL)
+}
+
 pub fn fetch_latest_darner_release() -> Result<DarnerReleaseInfo, String> {
     let resp = ureq::get(DARNER_RELEASES_API)
         .set("User-Agent", "fitlixo-studio/0.1.0")

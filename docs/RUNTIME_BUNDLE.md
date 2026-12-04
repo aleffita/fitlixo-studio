@@ -63,10 +63,25 @@ variables (`DARNER_TARGET_RES`) was not even read by the runtime.
    bridge lets an explicit variable win, and the artifact never carries it).
 5. The runtime (patch 0006) loads the artifact at boot and materializes the
    block into its own process environment once (`apply_to_environment`,
-   running before any thread exists, never clobbering a pre-set variable).
-   Everything the runtime reads internally — including the 56-key
-   translator identity (`shader_cache.rs KEYED`) — resolves from the
-   materialized values.
+   running before any thread exists, never clobbering a pre-set variable;
+   the `[fitlixo.extra]` escape hatch goes to the environment too — that is
+   its whole point). Everything the runtime reads internally — including
+   the 56-key translator identity (`shader_cache.rs KEYED`) — resolves from
+   the materialized values.
+6. **The contract probe + self-healing** (`provisioner::ensure_runtime_contract`,
+   `darner_service::probe_config_contract`): before every spawn the launcher
+   runs `darner.exe --version` with a probe artifact set and looks for the
+   `fitlixo config:` sentinel — the patched runtime prints it, a runtime
+   older than the contract does not (verified end to end in this session:
+   the gate8 build prints `fitlixo config: 1 switches…`, the deployed
+   pre-contract exe prints nothing). A stale runtime is DEPLOYED OVER from
+   the bundled artifact (the same decrypt-and-write the provision step
+   runs, from `<cache root>\dist\darner-patched.flx`), the probe re-runs,
+   and only a runtime that still fails after the refresh is refused with
+   the rebuild instruction. A missing refresh source refuses with "run the
+   deploy step". This closes the failure the 2026-12-03 session hit: the
+   new launcher wrote the artifact and the OLD deployed runtime rejected
+   `[fitlixo]` as an unknown field mid-preload.
 
 The launch profile's CLI args (`--res`, `--dlss`, `--fg-type`, …) are
 unchanged: they are the runtime's own command surface; the config artifact

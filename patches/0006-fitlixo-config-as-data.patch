@@ -52,10 +52,10 @@ index 35df954..4cab913 100644
  
 diff --git a/crates/darner-core/src/fitlixo.rs b/crates/darner-core/src/fitlixo.rs
 new file mode 100644
-index 0000000..cd4c0e1
+index 0000000..d902953
 --- /dev/null
 +++ b/crates/darner-core/src/fitlixo.rs
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,213 @@
 +//! The `[fitlixo]` configuration block: the launcher's knobs as **data**.
 +//!
 +//! The launcher used to configure the runtime by scattering `DARNER_*`
@@ -186,16 +186,24 @@ index 0000000..cd4c0e1
 +pub fn apply_to_environment() -> usize {
 +    let Some(cfg) = CONFIG.get() else { return 0 };
 +    let mut applied = 0;
-+    for (key, value) in materialized(cfg) {
++    let mut apply = |key: &str, value: String, applied: &mut usize| {
 +        // An explicit variable already in the environment (a bench override,
 +        // the F1 picks' own writes) wins: the bridge never clobbers it.
-+        if std::env::var_os(&key).is_some() {
-+            continue;
++        if std::env::var_os(key).is_some() {
++            return;
 +        }
 +        // SAFETY: single-threaded at this point (see the doc comment); no
 +        // other thread can observe a torn environment.
-+        unsafe { std::env::set_var(&key, &value) };
-+        applied += 1;
++        unsafe { std::env::set_var(key, &value) };
++        *applied += 1;
++    };
++    for (key, value) in materialized(cfg) {
++        apply(key, value, &mut applied);
++    }
++    // The escape hatch goes to the environment too: that is its whole point —
++    // any `DARNER_*` key the launcher forwards verbatim, typed or not.
++    for (key, value) in &cfg.extra {
++        apply(key, value.clone(), &mut applied);
 +    }
 +    applied
 +}
