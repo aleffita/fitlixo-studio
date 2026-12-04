@@ -1,4 +1,5 @@
 mod components;
+mod coproc_cuda;
 mod i18n;
 mod overlay;
 mod state;

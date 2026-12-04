@@ -120,6 +120,9 @@ pub struct AppState {
     pub busy: bool,
     pub rx: Receiver<BgEvent>,
     pub tx: Sender<BgEvent>,
+    /// The co-processor's worker (the secondary GPU's own thread), when the
+    /// plan named one. The hot path holds only the ring handle it exposes.
+    pub coproc: Option<fitlixo_core::services::coprocessor::Coprocessor>,
 }
 
 impl AppState {
@@ -254,10 +257,49 @@ impl AppState {
             busy: false,
             rx,
             tx,
+            coproc: None,
         };
         app.refresh_local_status_async();
         app.run_rig_doctor_silent_async();
+        app.start_coprocessor();
         app
+    }
+
+    /// Start the co-processor's worker when the plan names a second GPU: the
+    /// worker owns the device for the whole session; the hot path's submits
+    /// and drains never wait (the domain's ring). Idempotent at startup.
+    pub fn start_coprocessor(&mut self) {
+        use fitlixo_core::domain::coprocessor::{CoprocDevice, CoprocPlan};
+        let exec = OsCommandExecutor;
+        let devices = fitlixo_core::services::runtime_config_service::detect_devices(&exec);
+        let plan = CoprocPlan::build(&devices);
+        let secondary = devices.iter().copied().find(|d| !d.is_primary);
+        let Some(secondary) = secondary else {
+            return;
+        };
+        if plan.device_for(fitlixo_core::domain::coprocessor::CoprocKind::FoldHash).is_none() {
+            return;
+        }
+        // The real backend: the CUDA adapter (the fold on the worker's CPU,
+        // the detile/mip on the device). Absent CUDA or PTX: no co-processor
+        // — the launcher computes inline, unchanged.
+        if let Some(backend) = crate::coproc_cuda::CudaBackend::open(
+            secondary.device_id,
+            secondary.vram_mb,
+        ) {
+            if let Some(co) = fitlixo_core::services::coprocessor::Coprocessor::start(
+                Box::new(backend),
+                &plan,
+                fitlixo_core::domain::coprocessor::RING_DEPTH,
+            ) {
+                self.push_log(format!(
+                    "[+] Co-processor online: device {} ({} MiB) — the ring is live, the hot path never waits",
+                    co.device_id(),
+                    secondary.vram_mb
+                ));
+                self.coproc = Some(co);
+            }
+        }
     }
 
     pub fn profile_robdd_hash(lock: &FitLixoLockfile) -> u64 {
