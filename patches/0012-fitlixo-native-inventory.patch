@@ -1,0 +1,389 @@
+diff --git a/apps/darner/src/main.rs b/apps/darner/src/main.rs
+index 1aab08a..37d2e37 100644
+--- a/apps/darner/src/main.rs
++++ b/apps/darner/src/main.rs
+@@ -7,6 +7,7 @@ mod census;
+ mod fitlixo_ipc;
+ mod gpu_pipeline;
+ mod inspect;
++mod native_inventory;
+ #[cfg(windows)]
+ mod play;
+ #[cfg(windows)]
+diff --git a/apps/darner/src/native_inventory.rs b/apps/darner/src/native_inventory.rs
+new file mode 100644
+index 0000000..1e72f44
+--- /dev/null
++++ b/apps/darner/src/native_inventory.rs
+@@ -0,0 +1,281 @@
++//! The **native inventory**: the title's programs as DATA.
++//!
++//! Every shader container the title ships carries TWO forms of the same
++//! program: the DXIL bitcode (a linear form a host compiler re-processes —
++//! the degradação the mathesis proves: the linear form is strictly weaker
++//! than the program's DAG shape) and the **native GFX10 program** the
++//! console actually runs — machine code, wave64/32, VGPR bounds, the root
++//! layout the parameters arrive through, the resources it reads.
++//!
++//! The precompile used to look only at the first. This inventory extracts
++//! the second: `darner_shader::native::native_programs` decodes the XDAT
++//! records, and the inventory writes one content-addressed TOC — the title's
++//! own norms, materialized. The dispatcher of the no-compiler pipeline plans
++//! from this file: which stage classes the title runs, at what wave width,
++//! how big the code is — and the runtime re-derives the exact program from
++//! the container when it executes one (the decode is an inflate + a parse,
++//! not a compile).
++//!
++//! Integrity: blake3-tagged like the scan index. Damaged: the next pass
++//! rebuilds it.
++
++use std::io::Write;
++use std::path::{Path, PathBuf};
++
++const MAGIC: &[u8; 8] = b"FLXNATV1";
++
++/// One program of the inventory, in the integer domain.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct ProgramRecord {
++    /// The stage (the shader cache's STAGES order: Ls Hs Es Gs Vs Ps Ms Cs).
++    pub stage: u8,
++    /// 1 = the console runs it as one 64-lane wave.
++    pub wave64: u8,
++    /// VGPRs the program uses (v0 up to this).
++    pub vgprs: u16,
++    /// The machine code's length in bytes.
++    pub code_len: u32,
++    /// blake3 prefix (16 bytes) of the execution form (`patched_code`).
++    pub code_hash: [u8; 16],
++    /// Compute only: the dispatch's thread-group (x, y, z); zeros elsewhere.
++    pub group: [u32; 3],
++}
++
++/// One container's line of the TOC.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ContainerPrograms {
++    /// blake3 of the container bytes (the same identity the shader cache
++    /// and the norma fold use).
++    pub container: [u8; 32],
++    pub programs: Vec<ProgramRecord>,
++}
++
++/// The whole inventory.
++pub struct Inventory {
++    pub containers: Vec<ContainerPrograms>,
++}
++
++impl Inventory {
++    pub fn program_count(&self) -> u64 {
++        self.containers.iter().map(|c| c.programs.len() as u64).sum()
++    }
++
++    /// The stage histogram (stage index → count), for the dispatcher's plan.
++    pub fn stage_histogram(&self) -> [u64; 8] {
++        let mut out = [0u64; 8];
++        for c in &self.containers {
++            for p in &c.programs {
++                if (p.stage as usize) < out.len() {
++                    out[p.stage as usize] += 1;
++                }
++            }
++        }
++        out
++    }
++}
++
++fn inventory_path(dir: &Path) -> PathBuf {
++    dir.join("norma-native.bin")
++}
++
++/// The stage as the shader cache's STAGES order names it (Ls Hs Es Gs Vs Ps Ms Cs).
++pub fn stage_index(stage: darner_shader::HwStage) -> u8 {
++    use darner_shader::HwStage as S;
++    match stage {
++        S::Ls => 0,
++        S::Hs => 1,
++        S::Es => 2,
++        S::Gs => 3,
++        S::Vs => 4,
++        S::Ps => 5,
++        S::Ms => 6,
++        S::Cs => 7,
++    }
++}
++
++/// The records of one container's native programs, decoded from its bytes.
++/// `None`: the container carries no native part (the titles may strip the
++/// bitcode; the XDAT records are what carry the programs).
++pub fn decode_container(bytes: &[u8]) -> Option<ContainerPrograms> {
++    let container = darner_shader::Container::parse(bytes).ok()?;
++    let dxil = container.part(darner_shader::FourCC::DXIL).or_else(|| container.part(darner_shader::FourCC::ACCC))?;
++    let programs = darner_shader::native_programs(dxil.data).ok()?;
++    if programs.is_empty() {
++        return None;
++    }
++    let mut container_hash = [0u8; 32];
++    container_hash.copy_from_slice(blake3::hash(bytes).as_bytes());
++    let records = programs
++        .iter()
++        .map(|n| {
++            let code = n.patched_code();
++            let mut code_hash = [0u8; 16];
++            code_hash.copy_from_slice(&blake3::hash(&code).as_bytes()[..16]);
++            let group = match &n.io {
++                darner_shader::native::StageIo::Cs(io) => io.threads,
++                _ => [0u32; 3],
++            };
++            ProgramRecord {
++                stage: stage_index(n.stage),
++                wave64: u8::from(n.wave64),
++                vgprs: n.vgprs,
++                code_len: code.len() as u32,
++                code_hash,
++                group,
++            }
++        })
++        .collect();
++    Some(ContainerPrograms {
++        container: container_hash,
++        programs: records,
++    })
++}
++
++/// Write the inventory.
++pub fn store(dir: &Path, containers: &[ContainerPrograms]) {
++    let mut out = Vec::new();
++    out.extend_from_slice(MAGIC);
++    out.extend_from_slice(&(containers.len() as u32).to_le_bytes());
++    for c in containers {
++        out.extend_from_slice(&c.container);
++        out.push(c.programs.len() as u8);
++        for p in &c.programs {
++            out.push(p.stage);
++            out.push(p.wave64);
++            out.extend_from_slice(&p.vgprs.to_le_bytes());
++            out.extend_from_slice(&p.code_len.to_le_bytes());
++            out.extend_from_slice(&p.code_hash);
++            for g in p.group {
++                out.extend_from_slice(&g.to_le_bytes());
++            }
++        }
++    }
++    out.extend_from_slice(blake3::hash(&out).as_bytes());
++    let path = inventory_path(dir);
++    if let Some(parent) = path.parent() {
++        let _ = std::fs::create_dir_all(parent);
++    }
++    let tmp = path.with_extension("bin.tmp");
++    if let Ok(mut f) = std::fs::File::create(&tmp) {
++        if f.write_all(&out).is_ok() {
++            let _ = f.sync_all();
++            let _ = std::fs::rename(&tmp, &path);
++        }
++    }
++}
++
++/// Load the inventory. `None`: absent or damaged (the pass rebuilds it).
++pub fn load(dir: &Path) -> Option<Inventory> {
++    let bytes = std::fs::read(inventory_path(dir)).ok()?;
++    if bytes.len() < 8 + 4 + 32 {
++        return None;
++    }
++    if &bytes[..8] != MAGIC {
++        return None;
++    }
++    let digest_pos = bytes.len() - 32;
++    if blake3::hash(&bytes[..digest_pos]).as_bytes() != &bytes[digest_pos..] {
++        return None;
++    }
++    let count = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
++    let mut at = 12usize;
++    let mut containers = Vec::with_capacity(count);
++    for _ in 0..count {
++        if bytes.len() < at + 32 + 1 {
++            return None;
++        }
++        let mut container = [0u8; 32];
++        container.copy_from_slice(&bytes[at..at + 32]);
++        at += 32;
++        let programs_n = bytes[at] as usize;
++        at += 1;
++        let mut programs = Vec::with_capacity(programs_n);
++        for _ in 0..programs_n {
++            if bytes.len() < at + 2 + 2 + 4 + 16 + 12 {
++                return None;
++            }
++            let stage = bytes[at];
++            let wave64 = bytes[at + 1];
++            let vgprs = u16::from_le_bytes(bytes[at + 2..at + 4].try_into().ok()?);
++            let code_len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().ok()?);
++            let mut code_hash = [0u8; 16];
++            code_hash.copy_from_slice(&bytes[at + 8..at + 24]);
++            at += 24;
++            let mut group = [0u32; 3];
++            for g in &mut group {
++                *g = u32::from_le_bytes(bytes[at..at + 4].try_into().ok()?);
++                at += 4;
++            }
++            programs.push(ProgramRecord {
++                stage,
++                wave64,
++                vgprs,
++                code_len,
++                code_hash,
++                group,
++            });
++        }
++        containers.push(ContainerPrograms {
++            container,
++            programs,
++        });
++    }
++    Some(Inventory { containers })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn sample() -> Vec<ContainerPrograms> {
++        vec![ContainerPrograms {
++            container: [7u8; 32],
++            programs: vec![
++                ProgramRecord {
++                    stage: 7, // Cs
++                    wave64: 1,
++                    vgprs: 32,
++                    code_len: 4096,
++                    code_hash: [9u8; 16],
++                    group: [64, 1, 1],
++                },
++                ProgramRecord {
++                    stage: 5, // Ps
++                    wave64: 0,
++                    vgprs: 16,
++                    code_len: 2048,
++                    code_hash: [3u8; 16],
++                    group: [0, 0, 0],
++                },
++            ],
++        }]
++    }
++
++    #[test]
++    fn store_then_load_round_trips() {
++        let dir = std::env::temp_dir().join(format!("fitlixo-ninv-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        store(&dir, &sample());
++        let inv = load(&dir).expect("inventory loads");
++        assert_eq!(inv.containers, sample());
++        assert_eq!(inv.program_count(), 2);
++        let hist = inv.stage_histogram();
++        assert_eq!(hist[7], 1);
++        assert_eq!(hist[5], 1);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn damage_is_a_miss() {
++        let dir = std::env::temp_dir().join(format!("fitlixo-ninv2-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        store(&dir, &sample());
++        let p = dir.join("norma-native.bin");
++        let mut raw = std::fs::read(&p).unwrap();
++        let last = raw.len() - 40;
++        raw[last] ^= 0xFF;
++        std::fs::write(&p, &raw).unwrap();
++        assert!(load(&dir).is_none());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/apps/darner/src/translate.rs b/apps/darner/src/translate.rs
+index 9d255fe..e9956e8 100644
+--- a/apps/darner/src/translate.rs
++++ b/apps/darner/src/translate.rs
+@@ -634,6 +634,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+     }
+     let norma_path = index_dir.as_ref().map(|dir| dir.join("norma.bin"));
+     let norma_chunks = Mutex::new(Vec::new());
++    let native_records = Mutex::new(Vec::new());
+     let mut bytes_before = 0;
+     // The watchdog: ONE thread; a file whose read+translate runs past 30 s
+     // gets NAMED (once, then every minute) — a stall is never anonymous
+@@ -725,6 +726,14 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+                     failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                 }
+             }
++            // The native inventory: the container's own GFX10 programs, as
++            // the console runs them — decoded once per unique container,
++            // whatever the translation did. This is the title's norms
++            // materialized as data: the no-compiler pipeline plans from it
++            // and re-derives the exact program when it executes one.
++            if let Some(record) = crate::native_inventory::decode_container(&bytes) {
++                lock(&native_records).push(record);
++            }
+         });
+     }
+     WATCH_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+@@ -733,27 +742,50 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+     let failed_total: usize = failed.values().map(|f| f.0).sum();
+     // The scan index earns its keep only from a failure-free pass: with
+     // failures the next run re-runs everything (the retries must run).
++    let metas: Vec<(String, u64, u64)> = files
++        .iter()
++        .filter_map(|(path, len)| {
++            std::fs::metadata(path).ok().and_then(|m| {
++                m.modified().ok().and_then(|t| {
++                    t.duration_since(std::time::UNIX_EPOCH)
++                        .ok()
++                        .map(|d| (path.display().to_string(), *len, d.as_secs()))
++                })
++            })
++        })
++        .collect();
+     if failed_total == 0
+         && let Some(index_dir) = index_dir.as_ref()
+     {
+         let chunks = lock(&norma_chunks).clone();
+-        let metas: Vec<(String, u64, u64)> = files
+-            .iter()
+-            .filter_map(|(path, len)| {
+-                std::fs::metadata(path).ok().and_then(|m| {
+-                    m.modified().ok().and_then(|t| {
+-                        t.duration_since(std::time::UNIX_EPOCH)
+-                            .ok()
+-                            .map(|d| (path.display().to_string(), *len, d.as_secs()))
+-                    })
+-                })
+-            })
+-            .collect();
+         crate::scanindex::store(index_dir, crate::scanindex::fingerprint(&metas), &chunks);
+         println!(
+             "fitlixo scan index: written for {} containers (the next preload skips the re-read)",
+             chunks.len()
+         );
++    }
++    // The native inventory: written whatever the translation did (the decode
++    // is independent of it) — the title's norms, materialized.
++    if let Some(index_dir) = index_dir.as_ref() {
++        let records = lock(&native_records).clone();
++        crate::native_inventory::store(index_dir, &records);
++        let inv = crate::native_inventory::Inventory {
++            containers: records,
++        };
++        let hist = inv.stage_histogram();
++        println!(
++            "fitlixo native inventory: {} programs in {} containers (Ls {} Hs {} Es {} Gs {} Vs {} Ps {} Ms {} Cs {})",
++            inv.program_count(),
++            inv.containers.len(),
++            hist[0],
++            hist[1],
++            hist[2],
++            hist[3],
++            hist[4],
++            hist[5],
++            hist[6],
++            hist[7]
++        );
+         let _ = std::io::Write::flush(&mut std::io::stdout());
+     }
+     // Write the norma: the fold of all chunks. The profile hash stays 0 — the
