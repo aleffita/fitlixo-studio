@@ -779,6 +779,22 @@ impl AppState {
         let cancel = self.install_cancel.clone();
         let tx = self.tx.clone();
         self.push_log("[*] Starting shader cache & boot preparation...");
+        // The runtime config artifact: written here, before the preload spawn —
+        // the headless preload passes only its path (`DARNER_CONFIG`), so the
+        // file must exist first (patch 0006 reads it; a missing file is a
+        // hard error).
+        match self.write_runtime_config_now() {
+            Ok(path) => self.push_log(format!("[+] Runtime config written: {}", path.display())),
+            Err(e) => {
+                self.push_log(format!("[-] Runtime config write failed: {e} — not preloading."));
+                self.busy = false;
+                self.operation_started_at = None;
+                let _ = self.tx.send(BgEvent::TaskFinished(format!(
+                    "[-] Shader preparation failed: {e}"
+                )));
+                return;
+            }
+        }
 
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
@@ -846,25 +862,17 @@ impl AppState {
         });
     }
 
-    pub fn launch_runtime(&mut self, dry_run: bool) {
-        let Some(pkg_dir) = self.lockfile.package_dir.clone() else {
-            self.push_log("[-] Set the package folder first in Tools & Setup.");
-            return;
-        };
-        if self.lockfile.package_exe_name.is_empty() {
-            self.push_log("[-] No executable detected in package folder.");
-            return;
-        }
-        let pkg_exe = pkg_dir.join(&self.lockfile.package_exe_name);
+    /// The launch profile as the F1 settings currently choose it (the
+    /// resolution and the fullscreen the wizard/F1 menu hold). Shared by the
+    /// game launch and the runtime-config write, so both describe the SAME
+    /// choice.
+    pub fn current_launch_profile(&self) -> fitlixo_core::domain::profile::LaunchProfile {
         let mut profile = self.lockfile.active_profile_cfg();
         match self.f1_settings.get("DARNER_MENU_RES") {
             "720" => {
                 profile.scaling_mode = fitlixo_core::domain::profile::ScalingMode::Fixed(720);
             }
-            "1080" => {
-                profile.scaling_mode = fitlixo_core::domain::profile::ScalingMode::Fixed(1080);
-            }
-            "1080to1440" => {
+            "1080" | "1080to1440" => {
                 profile.scaling_mode = fitlixo_core::domain::profile::ScalingMode::Fixed(1080);
             }
             "1440" => {
@@ -878,6 +886,66 @@ impl AppState {
         if self.f1_settings.get("DARNER_FULLSCREEN") == "1" {
             profile.fullscreen = true;
         }
+        profile
+    }
+
+    /// Build and write the runtime config artifact (`darner.toml`) into the
+    /// Darner home. Called before EVERY runtime spawn: the launcher passes
+    /// only its path (`DARNER_CONFIG`), so the file must exist first. The
+    /// same lockfile/profile render byte-identical text (the write is atomic).
+    pub fn write_runtime_config_now(&self) -> Result<PathBuf, String> {
+        let home = resolve_darner_home(&self.lockfile);
+        let profile = self.current_launch_profile();
+        // The prompt style: the F1 override wins over the lockfile's choice;
+        // an empty override keeps the lockfile's (and `None` keeps the
+        // runtime's own default).
+        let prompts = {
+            let override_value = self.f1_settings.get("DARNER_PROMPTS").trim().to_string();
+            if override_value.is_empty() {
+                let lock_mode = self.lockfile.darner.prompts_mode.trim().to_string();
+                if lock_mode.is_empty() || lock_mode == "pending" {
+                    None
+                } else {
+                    Some(lock_mode)
+                }
+            } else {
+                Some(override_value)
+            }
+        };
+        let path = fitlixo_core::services::runtime_config_service::ensure_written(
+            &self.lockfile,
+            &profile,
+            &home,
+            prompts,
+            &OsCommandExecutor,
+        )?;
+        Ok(path)
+    }
+
+    pub fn launch_runtime(&mut self, dry_run: bool) {
+        let Some(pkg_dir) = self.lockfile.package_dir.clone() else {
+            self.push_log("[-] Set the package folder first in Tools & Setup.");
+            return;
+        };
+        if self.lockfile.package_exe_name.is_empty() {
+            self.push_log("[-] No executable detected in package folder.");
+            return;
+        }
+        let pkg_exe = pkg_dir.join(&self.lockfile.package_exe_name);
+        let profile = self.current_launch_profile();
+        // The runtime config artifact: written here, before the spawn, and its
+        // path is the only config the process receives (patch 0006 reads it).
+        let config_path = match self.write_runtime_config_now() {
+            Ok(path) => {
+                self.push_log(format!("[+] Runtime config written: {}", path.display()));
+                path
+            }
+            Err(e) => {
+                self.push_log(format!("[-] Runtime config write failed: {e} — not launching."));
+                return;
+            }
+        };
+        let darner_home = resolve_darner_home(&self.lockfile);
         let prompts_override = self.f1_settings.get("DARNER_PROMPTS").to_string();
         let skip_precompile = self.boot_certified && !dry_run;
         let runtime = self.lockfile.active_runtime;
@@ -898,14 +966,8 @@ impl AppState {
                     .darner_exe_path
                     .clone()
                     .unwrap_or_else(|| darner_cfg.darner_dir.join("darner.exe"));
-                let (args, envs) = profile.build_darner_args(
-                    &pkg_exe,
-                    false,
-                    darner_cfg.darner_home.as_deref(),
-                    &darner_cfg.prompts_mode,
-                    darner_cfg.pipeline_workers,
-                    darner_cfg.texture_room_percent,
-                );
+                let (args, envs) =
+                    profile.build_darner_args(&pkg_exe, false, Some(darner_home.as_path()));
                 let _ = tx.send(BgEvent::Log(format!(
                     "[*] Darner (headless UI suppressed): {} {}",
                     exe.display(),
@@ -930,8 +992,6 @@ impl AppState {
                 cmd.args(&args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
-                    .env("DARNER_PRELOAD", "0")
-                    .env("DARNER_KEEP_OLD_SHADERS", "1")
                     .env("TMP", &tmp_dir)
                     .env("TEMP", &tmp_dir);
                 if let Some(ref srv) = telemetry {
@@ -942,6 +1002,9 @@ impl AppState {
                     )));
                 }
                 if skip_precompile {
+                    // The launch-time decision to skip the preload: an explicit
+                    // per-run override (the bridge lets an explicit variable win
+                    // over the artifact — this is the sanctioned use).
                     cmd.env("DARNER_FIRST_START_PRELOAD", "0");
                 }
                 for (k, v) in envs {

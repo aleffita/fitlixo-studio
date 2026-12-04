@@ -74,6 +74,10 @@ pub struct FitLixoKnobs {
     /// The target resolution token (`720`, `1080`, `1440`, `4k`), if pinned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_res: Option<String>,
+    /// The prompt style (`auto`, `console`, `playstation`); `None` keeps the
+    /// runtime's own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompts: Option<String>,
     /// The frame interval override: `auto`, a microsecond count, or `uncapped`.
     pub frame_interval_us: String,
     /// Levels-on-demand policy: `auto`, `0`, `1`.
@@ -82,6 +86,17 @@ pub struct FitLixoKnobs {
     pub gpu_detile: String,
     /// Preload worker count (0 = let the runtime decide).
     pub preload_jobs: u32,
+    /// The shader-build worker count at play (`DARNER_PIPELINE_WORKERS`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pipeline_workers: Option<u32>,
+    /// The video-memory share textures may fill, in percent
+    /// (`DARNER_TEXTURE_ROOM_PERCENT`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub texture_room_percent: Option<u8>,
+    /// The per-frame wait for not-yet-built pipelines, in milliseconds
+    /// (`DARNER_PIPELINE_WAIT_MS`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pipeline_wait_ms: Option<u32>,
     /// The co-processor block.
     pub coprocessor: CoprocessorKnobs,
 }
@@ -93,10 +108,14 @@ impl Default for FitLixoKnobs {
             force_clean_shaders: false,
             fullscreen: false,
             target_res: None,
+            prompts: None,
             frame_interval_us: "auto".to_string(),
             levels_on_demand: "auto".to_string(),
             gpu_detile: "0".to_string(),
             preload_jobs: 0,
+            pipeline_workers: None,
+            texture_room_percent: None,
+            pipeline_wait_ms: None,
             coprocessor: CoprocessorKnobs::default(),
         }
     }

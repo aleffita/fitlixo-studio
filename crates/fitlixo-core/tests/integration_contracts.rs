@@ -174,21 +174,17 @@ fn contract_target_res_720_1080_and_embedded_blobs() {
     let pkg_exe = std::path::Path::new("game.exe");
     let mut p720 = LaunchProfile::recommended_tier();
     p720.scaling_mode = ScalingMode::Fixed(720);
-    let (args720, env720) = p720.build_darner_args(pkg_exe, false, None, "auto", None, None);
+    let (args720, env720) = p720.build_darner_args(pkg_exe, false, None);
     assert!(args720.contains(&format!("--{}", sv(sid::CLI_CONSOLE_COMPACT))));
-    assert_eq!(
-        env720.get("DARNER_TARGET_RES").map(String::as_str),
-        Some("720")
-    );
+    // No home → no config variable: the resolution travels as the CLI arg and
+    // the artifact (written at launch), never as a `DARNER_*` env knob.
+    assert!(env720.is_empty());
 
     let mut p1080 = LaunchProfile::recommended_tier();
     p1080.scaling_mode = ScalingMode::Fixed(1080);
-    let (args1080, env1080) = p1080.build_darner_args(pkg_exe, false, None, "auto", None, None);
+    let (args1080, env1080) = p1080.build_darner_args(pkg_exe, false, None);
     assert!(args1080.windows(2).any(|w| w == ["--res", "1080to1440"]));
-    assert_eq!(
-        env1080.get("DARNER_TARGET_RES").map(String::as_str),
-        Some("1080")
-    );
+    assert!(env1080.is_empty());
 
     let darner_zip = decrypt_blob(DARNER_SOURCE_BLOB).expect("Darner blob decrypts");
     assert_eq!(&darner_zip[..2], b"PK");

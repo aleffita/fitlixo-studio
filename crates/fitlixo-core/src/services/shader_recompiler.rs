@@ -244,7 +244,7 @@ pub fn run_darner_headless_preload(
         dxbc_containers_found: 0,
     });
     on_log(format!(
-        "[darner] Launching preload: {} preload \"{}\" --used --jobs {} (DARNER_KEEP_OLD_SHADERS=1)",
+        "[darner] Launching preload: {} preload \"{}\" --used --jobs {} (config artifact: darner.toml [fitlixo])",
         darner_exe.display(),
         pkg_str,
         jobs_str

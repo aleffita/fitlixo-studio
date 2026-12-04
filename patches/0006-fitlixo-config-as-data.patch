@@ -52,10 +52,10 @@ index 35df954..4cab913 100644
  
 diff --git a/crates/darner-core/src/fitlixo.rs b/crates/darner-core/src/fitlixo.rs
 new file mode 100644
-index 0000000..6b1d34b
+index 0000000..cd4c0e1
 --- /dev/null
 +++ b/crates/darner-core/src/fitlixo.rs
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,205 @@
 +//! The `[fitlixo]` configuration block: the launcher's knobs as **data**.
 +//!
 +//! The launcher used to configure the runtime by scattering `DARNER_*`
@@ -87,6 +87,8 @@ index 0000000..6b1d34b
 +    #[serde(default)]
 +    pub target_res: Option<String>,
 +    #[serde(default)]
++    pub prompts: Option<String>,
++    #[serde(default)]
 +    pub frame_interval_us: Option<String>,
 +    #[serde(default)]
 +    pub levels_on_demand: Option<String>,
@@ -94,6 +96,12 @@ index 0000000..6b1d34b
 +    pub gpu_detile: Option<String>,
 +    #[serde(default)]
 +    pub preload_jobs: Option<u32>,
++    #[serde(default)]
++    pub pipeline_workers: Option<u32>,
++    #[serde(default)]
++    pub texture_room_percent: Option<u8>,
++    #[serde(default)]
++    pub pipeline_wait_ms: Option<u32>,
 +    #[serde(default)]
 +    pub coprocessor: FitLixoCoprocessor,
 +    /// The escape hatch: any `DARNER_*` key the launcher forwards verbatim.
@@ -143,10 +151,14 @@ index 0000000..6b1d34b
 +    push(&mut out, "DARNER_FORCE_CLEAN_SHADERS", boolean(cfg.force_clean_shaders));
 +    push(&mut out, "DARNER_FULLSCREEN", boolean(cfg.fullscreen));
 +    push(&mut out, "DARNER_TARGET_RES", cfg.target_res.clone());
++    push(&mut out, "DARNER_PROMPTS", cfg.prompts.clone());
 +    push(&mut out, "DARNER_FRAME_INTERVAL_US", cfg.frame_interval_us.clone());
 +    push(&mut out, "DARNER_LEVELS_ON_DEMAND", cfg.levels_on_demand.clone());
 +    push(&mut out, "DARNER_GPU_DETILE", cfg.gpu_detile.clone());
 +    push(&mut out, "DARNER_PRELOAD_JOBS", cfg.preload_jobs.map(|v| v.to_string()));
++    push(&mut out, "DARNER_PIPELINE_WORKERS", cfg.pipeline_workers.map(|v| v.to_string()));
++    push(&mut out, "DARNER_TEXTURE_ROOM_PERCENT", cfg.texture_room_percent.map(|v| v.to_string()));
++    push(&mut out, "DARNER_PIPELINE_WAIT_MS", cfg.pipeline_wait_ms.map(|v| v.to_string()));
 +    push(&mut out, "DARNER_COPROC_ENABLED", boolean(cfg.coprocessor.enabled));
 +    push(&mut out, "DARNER_COPROC_DEVICE", cfg.coprocessor.device_id.map(|v| v.to_string()));
 +    push(&mut out, "DARNER_COPROC_CAPACITY_MB", cfg.coprocessor.capacity_mb.map(|v| v.to_string()));
@@ -175,6 +187,11 @@ index 0000000..6b1d34b
 +    let Some(cfg) = CONFIG.get() else { return 0 };
 +    let mut applied = 0;
 +    for (key, value) in materialized(cfg) {
++        // An explicit variable already in the environment (a bench override,
++        // the F1 picks' own writes) wins: the bridge never clobbers it.
++        if std::env::var_os(&key).is_some() {
++            continue;
++        }
 +        // SAFETY: single-threaded at this point (see the doc comment); no
 +        // other thread can observe a torn environment.
 +        unsafe { std::env::set_var(&key, &value) };

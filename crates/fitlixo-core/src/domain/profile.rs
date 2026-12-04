@@ -213,21 +213,16 @@ impl LaunchProfile {
         package_exe: &Path,
         preload: bool,
         darner_home: Option<&Path>,
-        prompts_mode: &str,
-        pipeline_workers: Option<u32>,
-        texture_room_percent: Option<u8>,
     ) -> (Vec<String>, BTreeMap<String, String>) {
         let mut args = vec!["play".to_string(), package_exe.display().to_string()];
         if !self.high_profile {
             args.push(format!("--{}", sv(sid::CLI_CONSOLE_COMPACT)));
         }
-        let mut res_env: Option<(&'static str, &'static str)> = None;
         match self.scaling_mode {
             ScalingMode::Fixed(720) => {
                 if self.high_profile {
                     args.push(format!("--{}", sv(sid::CLI_CONSOLE_COMPACT)));
                 }
-                res_env = Some(("DARNER_TARGET_RES", "720"));
             }
             ScalingMode::Fixed(1440) => {
                 args.push("--res".to_string());
@@ -236,7 +231,6 @@ impl LaunchProfile {
             ScalingMode::Fixed(1080) => {
                 args.push("--res".to_string());
                 args.push("1080to1440".to_string());
-                res_env = Some(("DARNER_TARGET_RES", "1080"));
             }
             ScalingMode::Fixed(2160) => {
                 args.push("--res".to_string());
@@ -272,8 +266,8 @@ impl LaunchProfile {
         }
         let mut env = BTreeMap::new();
         if let Some(home) = darner_home {
-            // The launcher passes ONE environment variable: the path of the
-            // config artifact. Every switch travels inside `darner.toml`
+            // The launcher passes exactly ONE config environment variable: the
+            // path of the artifact. Every switch travels inside `darner.toml`
             // (config-as-data; the runtime's bridge materializes it at boot).
             env.insert(
                 "DARNER_CONFIG".to_string(),
@@ -281,24 +275,6 @@ impl LaunchProfile {
                     .display()
                     .to_string(),
             );
-        }
-        if !prompts_mode.trim().is_empty() {
-            env.insert(
-                "DARNER_PROMPTS".to_string(),
-                prompts_mode.trim().to_string(),
-            );
-        }
-        if let Some(workers) = pipeline_workers {
-            env.insert("DARNER_PIPELINE_WORKERS".to_string(), workers.to_string());
-        }
-        if let Some(room) = texture_room_percent {
-            env.insert("DARNER_TEXTURE_ROOM_PERCENT".to_string(), room.to_string());
-        }
-        if let Some((k, v)) = res_env {
-            env.insert(k.to_string(), v.to_string());
-        }
-        if let Some(wait_ms) = self.shader_wait_ms {
-            env.insert("DARNER_PIPELINE_WAIT_MS".to_string(), wait_ms.to_string());
         }
         for (k, v) in &self.extra_more {
             env.insert(k.clone(), v.clone());
@@ -329,14 +305,8 @@ mod tests {
         assert!(!profile.warnings().is_empty());
 
         let compact = LaunchProfile::upscaled_tier();
-        let (dargs, denv) = compact.build_darner_args(
-            &PathBuf::from(r"D:\Pkg\title.exe"),
-            false,
-            Some(Path::new(r"Z:\Cache\home")),
-            "auto",
-            Some(6),
-            Some(82),
-        );
+        let (dargs, denv) =
+            compact.build_darner_args(&PathBuf::from(r"D:\Pkg\title.exe"), false, Some(Path::new(r"Z:\Cache\home")));
         assert_eq!(dargs[0], "play");
         assert!(
             !dargs

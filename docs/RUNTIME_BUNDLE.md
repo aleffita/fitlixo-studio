@@ -26,14 +26,15 @@ darner` compiles (verified in this session, release profile).
 | 0009 | The indirect draw list (`drawlist.rs`): the two-stage prefix scan (the port of the indirect-rendering sample's `03_ScanInstances` + `04_ScanGroupSums`) over per-instance predicates, the draw-args buffer, the LOD band and Hi-Z mip selection — the CPU oracle the co-processor's kernel must match bit-for-bit. (`crate::indirect` — the title's own indirect-args clamp — is untouched.) | `drawlist.rs` (new), darner-gpu `lib.rs` |
 | 0010 | The tetrahedral cages (`bvhcage.rs`): the rest→deformed 3×4 affine per cage cell, the mini-BLAS topology key (identical rest-pose cages share ONE built BVH), the deformed bounds, the instance record — the port of the runtime's `tetra_cage` probe, CPU oracle for the co-processor's deform kernel | `bvhcage.rs` (new), darner-gpu `lib.rs` |
 
-## 2. The config contract (config-as-data, ONE variable)
+## 2. The config contract (config-as-data, zero knob variables)
 
 **Before**: the launcher scattered `DARNER_*` environment variables across
 every spawn (`DARNER_KEEP_OLD_SHADERS`, `DARNER_TARGET_RES`, `DARNER_HOME`,
-`DARNER_STREAMLINE_DIR`, `DARNER_FIDELITYFX_DIR`, `DARNER_FULLSCREEN`, …)
-and wrote a loose `darner-settings.txt`. Unversioned, unordered, invisible
-to a packaged runtime, and one of the variables (`DARNER_TARGET_RES`) was
-not even read by the runtime.
+`DARNER_STREAMLINE_DIR`, `DARNER_FIDELITYFX_DIR`, `DARNER_FULLSCREEN`,
+`DARNER_PROMPTS`, `DARNER_PIPELINE_WORKERS`, `DARNER_TEXTURE_ROOM_PERCENT`,
+`DARNER_PIPELINE_WAIT_MS`, …) and wrote a loose `darner-settings.txt`.
+Unversioned, unordered, invisible to a packaged runtime — and one of the
+variables (`DARNER_TARGET_RES`) was not even read by the runtime.
 
 **Now**:
 1. `fitlixo-core` renders the canonical artifact (`domain::runtime_config`):
@@ -41,23 +42,38 @@ not even read by the runtime.
    typed) + `[fitlixo.coprocessor]` (the dual-GPU plan as data). The render
    is byte-deterministic; `deny_unknown_fields` fails a typo loudly; the
    write is atomic (write-then-rename).
-2. `services::runtime_config_service` builds it from the lockfile + the
-   launch profile + the detected GPU plan, and writes it into the Darner
-   home as `darner.toml`.
-3. The launcher passes exactly ONE environment variable on every spawn:
-   `DARNER_CONFIG=<path>` (the artifact's address — not a knob). The runtime
-   (patch 0006) loads it at boot, before any switch is read, and
-   materializes the block into its own process environment once
-   (`apply_to_environment`, documented as the single writer, running before
-   any thread exists). Everything the runtime reads internally — including
-   the 56-key translator identity (`shader_cache.rs KEYED`) — resolves from
-   the materialized values. A bench's explicit `DARNER_*` override still
-   wins (the bridge does not clobber a pre-set variable).
+2. `services::runtime_config_service::ensure_written` builds it from the
+   lockfile + the launch profile + the devices `detect_devices` enumerates
+   via `nvidia-smi` (largest VRAM = primary; the rest are co-processor
+   candidates), and writes it into the Darner home as `darner.toml`. The
+   `[paths]` reproduce the runtime's own `DARNER_HOME` layout
+   (`home\cache`, `home\data` — siblings, so the runtime's
+   data-not-inside-cache validation holds, and the shader caches and the
+   norma stay where earlier runs left them).
+3. The launcher calls `write_runtime_config_now()` **before every runtime
+   spawn** — the shader-prep path and the game launch both — and a failed
+   write refuses the spawn (a missing file is the runtime's hard error;
+   the user-visible failure on 2026-12-03, `DARNER_CONFIG points at …
+   which does not exist`, was exactly the launcher spawning without having
+   written the file — fixed by this call).
+4. The spawn passes the **pointer variables only**: `DARNER_CONFIG` (the
+   artifact's path) and `DARNER_HOME` (the runtime's home). Zero knobs as
+   environment variables. The one sanctioned per-run override is
+   `DARNER_FIRST_START_PRELOAD=0` (the launch-time skip decision — the
+   bridge lets an explicit variable win, and the artifact never carries it).
+5. The runtime (patch 0006) loads the artifact at boot and materializes the
+   block into its own process environment once (`apply_to_environment`,
+   running before any thread exists, never clobbering a pre-set variable).
+   Everything the runtime reads internally — including the 56-key
+   translator identity (`shader_cache.rs KEYED`) — resolves from the
+   materialized values.
 
 The launch profile's CLI args (`--res`, `--dlss`, `--fg-type`, …) are
 unchanged: they are the runtime's own command surface; the config artifact
 carries the runtime's switches, and frame-gen stays an argument (verified
-by `the_frame_gen_knobs_do_not_leak_into_the_config`).
+by `the_frame_gen_knobs_do_not_leak_into_the_config`). Verified against the
+real runtime in this session: `darner --version` with `DARNER_CONFIG` set
+prints `fitlixo config: 7 switches from darner.toml [fitlixo]`.
 
 ## 3. The co-processor contract (NON-NEGOTIABLE)
 
