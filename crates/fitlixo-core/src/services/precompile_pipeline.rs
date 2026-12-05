@@ -266,6 +266,56 @@ pub fn check_toolset(caps: &HardwareCaps, toolset: &ToolsetStatus) -> Vec<String
     missing
 }
 
+/// Parse `"7.5"` into `(7, 5)`; `"0"`/`"-"`/garbage → `(0, 0)`.
+fn parse_compute_cap(cap: &str) -> (u32, u32) {
+    let mut parts = cap.split('.');
+    let major = parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    (major, minor)
+}
+
+/// Build the pipeline view from the launcher's existing probes: the device
+/// inventory (`detect_devices`) and the CUDA UVA report (`probe_cuda_uma`).
+/// No new OS probe; `nvcc`/OptiX paths are build-time only and stay `None`.
+pub fn caps_from_probe(
+    devices: &[crate::domain::coprocessor::CoprocDevice],
+    cuda: &crate::services::cuda_uma::CudaUmaReport,
+) -> HardwareCaps {
+    let (sm_major, sm_minor) = parse_compute_cap(&cuda.compute_cap);
+    let nvidia = cuda.cuda_driver_present;
+    HardwareCaps {
+        cuda_toolkit: nvidia,
+        optix_available: false,
+        nvenc_available: nvidia,
+        av1_decode_available: sm_major > 7 || (sm_major == 7 && sm_minor >= 5),
+        gpus: devices
+            .iter()
+            .map(|d| GpuInfo {
+                device_id: d.device_id,
+                vram_mb: d.vram_mb,
+                is_primary: d.is_primary,
+                sm_major,
+                sm_minor,
+            })
+            .collect(),
+        bcpack_cuda: nvidia,
+    }
+}
+
+/// The toolset status from the same probes; the missing list is filled from
+/// [`check_toolset`].
+pub fn toolset_from_probe(cuda: &crate::services::cuda_uma::CudaUmaReport) -> ToolsetStatus {
+    let (sm_major, sm_minor) = parse_compute_cap(&cuda.compute_cap);
+    ToolsetStatus {
+        nvcc_path: None,
+        cuda_toolkit_version: None,
+        optix_sdk_path: None,
+        nvenc_dll_present: cuda.cuda_driver_present,
+        av1_codec_supported: sm_major > 7 || (sm_major == 7 && sm_minor >= 5),
+        missing_for_full_pipeline: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

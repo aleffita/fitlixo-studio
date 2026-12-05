@@ -79,3 +79,30 @@ runtime and in the provisioner, not in the launcher's build.
 - `precompile_pipeline.rs`: the dual-GPU plan (the primary = the game, the secondary = the entire pre-process), the bit-identity check, the toolset status
 - The patches 0004 (the norma O(1) boot in Darner) + 0005 (the dual-GPU pipeline in Darner) integrate into the vendored runtime
 - The NEXT: the user tests the exe → the results → the fixes → the greenlit → then PR
+
+## Release Pipeline (the full flow)
+
+1. **Work stays local until the user greenlights** (the hard rule above).
+2. **Local release** for manual testing: make release ENV=dev (or
+   scripts/build-local-release.ps1) - builds the launcher, builds the
+   runtime, seals dist\dev\darner-patched.flx, stamps the lane on the
+   keychain manifest. The user tests the EXE from dist\<ENV>\ before
+   anything is pushed.
+3. **The runtime subrepo**: untime/darner is a git subrepo (branch
+   itlixo = the dev tree; main = the blob base). Every session MUST
+   commit the subrepo tree before building a release - the blob-seal reads
+   untime/darner/target/release/darner.exe.
+4. **CI prod release**: pushing a * tag runs .github/workflows/release.yml
+   (Windows runner, FITLIXO_ENV=prod): clean-room + workspace tests ->
+   launcher build -> keychain rotation -> blob extraction + full
+   patch-stack application -> runtime build -> seal -> GitHub release.
+   The patch stack (patches/*.patch, pinned by count in
+   EMBEDDED_PATCHES) must be regenerated (make patch-gen) whenever the
+   runtime tree moved, or the CI runtime artifact drifts silently - never
+   tag without it.
+5. **Lanes**: dev/staging carry the .local cert variants; the prod lane
+   refuses local builds. The lane is data on the artifact
+   (KeyChainManifest.channel), stamped by --rotate-keychain.
+6. **Manual pre-releases** for external testers may attach the locally
+   built dist\<ENV>\ artifacts as a pre-release, with the note that the
+   CI prod lane catches up at the next tag.

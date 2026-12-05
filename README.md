@@ -27,6 +27,23 @@ You can also download `fitlixo-studio.exe` directly from [GitHub Releases](https
 
 After setup, `fitlixo` is available globally in any terminal (`fitlixo`, `fitlixo-gui`, `fitlixo status`, `fitlixo play`).
 
+
+## The GPU Co-Processor Pipeline (v0.9 and on)
+
+The runtime ships with a CUDA co-processor megakernel (eib_kernels.cu, opcode-dispatched) that moves the title's pre-processing off the CPU and off the game's hot path:
+
+- **Shader norma**: Engram fingerprints hashed on the device in batches (256 records / 4 MiB), folded into one Mersenne P61 scalar - the O(1) boot contract for the title's shader corpus.
+- **The translator itself** (GFX10 -> DXIL, no DXC): parallel producer/consumer precompile, with the pure-device translation pipeline specified in the runtime's `docs/gpu-translation.md` (per-instruction decode, last-occurrence SSA scan, pointer-jumping structure, size-scan + scatter bitcode serialization).
+- **BCPack BC1-BC7 decode** DirectStorage -> CUDA -> DMA straight into title memory (zero host bounce).
+- **BVH work**: cage-deform bake for animated geometry (the static BLAS stays shared; the ray is transformed, not the mesh), the two-stage indirect-draw scan, and the DXR 1.1 replacement of the title's 52-program software builder.
+- **One GPU is enough**: with no second device named, the co-processor rides the game's own GPU in background slices; the hot path never waits. The determinism is proven by the device-parity unit tests, not re-checked at runtime.
+
+## Release Pipeline
+
+- **Local**: `make release ENV=dev|staging` (or `scripts/build-local-release.ps1`) - builds launcher + runtime, seals `darner-patched.flx`, stamps the channel on the keychain manifest, stages `dist\<ENV>\`.
+- **CI**: pushing a `v*` tag triggers `.github/workflows/release.yml` (Windows runner, prod lane): clean-room tests -> workspace tests -> launcher build -> keychain rotation -> blob extraction + full patch-stack application -> runtime build -> seal -> release assets.
+- **Lanes**: dev/staging carry the `.local` certificate variants; prod is the CI lane and refuses local builds.
+
 ## Core Capabilities
 
 | Feature | What It Does |

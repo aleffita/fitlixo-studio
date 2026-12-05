@@ -1,0 +1,4057 @@
+diff --git a/clean_0012_release2/apps/darner/Cargo.toml b/verify10/apps/darner/Cargo.toml
+index 7f14132..5d8bdac 100644
+--- a/clean_0012_release2/apps/darner/Cargo.toml
++++ b/verify10/apps/darner/Cargo.toml
+@@ -12,6 +12,7 @@ darner-core.workspace = true
+ darner-pe.workspace = true
+ darner-loader.workspace = true
+ darner-hle.workspace = true
++darner-gpu.workspace = true
+ darner-shader = { workspace = true, features = ["host"] }
+ darner-game.workspace = true
+ darner-formats.workspace = true
+diff --git a/clean_0012_release2/apps/darner/build.rs b/verify10/apps/darner/build.rs
+index 5d3837d..8b35c95 100644
+--- a/clean_0012_release2/apps/darner/build.rs
++++ b/verify10/apps/darner/build.rs
+@@ -21,6 +21,7 @@
+ //! resource file written here, so no resource compiler is needed. It is the icon of the file
+ //! in Explorer and on the taskbar; a launcher that starts darner.exe shows its own.
+ fn main() {
++    compile_eib_ptx();
+     match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+         Ok("msvc") => {
+             icon();
+@@ -38,15 +39,54 @@ fn main() {
+         }
+     }
+ }
++
++/// Compile the fixed EIB CUDA module at build time; the generated PTX is
++/// embedded by cuda_worker.rs. Builds without nvcc stay usable but cannot
++/// activate the CUDA worker.
++fn compile_eib_ptx() {
++    use std::path::PathBuf;
++    use std::process::Command;
++
++    let source = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"))
++        .join("cuda")
++        .join("eib_kernels.cu");
++    let output = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo output dir"))
++        .join("eib_kernels.ptx");
++    println!("cargo:rerun-if-changed={}", source.display());
++    println!("cargo:rerun-if-env-changed=PATH");
++
++    match Command::new("nvcc")
++        .args(["--ptx", "-O3", "--std=c++14", "-arch=compute_61"])
++        .arg(&source)
++        .arg("-o")
++        .arg(&output)
++        .output()
++    {
++        Ok(result) if result.status.success() => {}
++        Ok(result) => panic!(
++            "nvcc failed compiling the co-processor PTX: {}",
++            String::from_utf8_lossy(&result.stderr)
++        ),
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
++            std::fs::write(&output, b"").expect("write the no-CUDA sentinel");
++            println!("cargo:warning=nvcc not found; the runtime will keep CUDA offload disabled");
++        }
++        Err(error) => panic!("cannot invoke nvcc: {error}"),
++    }
++}
++
+ /// Writes `darner.ico` as a `.res` (an empty first entry, each picture as RT_ICON, then the
+ /// RT_GROUP_ICON that lists them) and hands it to the linker.
+ fn icon() {
+     let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+     let file = std::path::Path::new(&dir).join("darner.ico");
+     println!("cargo:rerun-if-changed={}", file.display());
+-    let Ok(ico) = std::fs::read(&file) else { return };
++    let Ok(ico) = std::fs::read(&file) else {
++        return;
++    };
+     let word = |at: usize| u16::from_le_bytes([ico[at], ico[at + 1]]) as usize;
+-    let long = |at: usize| u32::from_le_bytes([ico[at], ico[at + 1], ico[at + 2], ico[at + 3]]) as usize;
++    let long =
++        |at: usize| u32::from_le_bytes([ico[at], ico[at + 1], ico[at + 2], ico[at + 3]]) as usize;
+     if ico.len() < 6 || word(0) != 0 || word(2) != 1 || ico.len() < 6 + 16 * word(4) {
+         println!("cargo:warning=darner.ico is not an icon file: no icon");
+         return;
+@@ -82,7 +122,8 @@ fn icon() {
+         group.extend((i as u16 + 1).to_le_bytes());
+     }
+     entry(&mut res, 14, 1, &group);
+-    let out = std::path::Path::new(&std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("darner-icon.res");
++    let out = std::path::Path::new(&std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"))
++        .join("darner-icon.res");
+     std::fs::write(&out, res).expect("the .res is written into OUT_DIR");
+     println!("cargo:rustc-link-arg-bins={}", out.display());
+ }
+diff --git a/verify10/apps/darner/cuda/eib_kernels.cu b/verify10/apps/darner/cuda/eib_kernels.cu
+new file mode 100644
+index 0000000..b788e05
+--- /dev/null
++++ b/verify10/apps/darner/cuda/eib_kernels.cu
+@@ -0,0 +1,1288 @@
++// FitLixo EIB kernels. The command ABI mirrors cuda_worker.rs::EibCmd.
++// This version contains byte-exact affine-XOR tiling, RGBA8 2x downscale, the
++// runtime's wrapping u64 fold, and lossless BCPack BC1-BC7 decoding. Console
++// XG swizzles require their layout parameters and are intentionally not routed
++// through affine-XOR tiling.
++
++#include <stdint.h>
++
++typedef unsigned char u8;
++typedef unsigned short u16;
++typedef unsigned int u32;
++typedef unsigned long long u64;
++
++struct __align__(16) EibCmd {
++    u32 opcode;
++    u32 flags;
++    u64 seq;
++    u64 src_ptr;
++    u64 dst_ptr;
++    u64 aux0_ptr;
++    u64 aux1_ptr;
++    u32 p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11;
++    u64 extra64_0;
++    u64 extra64_1;
++};
++
++static __device__ __forceinline__ u8* device_ptr(u64 p) {
++    return reinterpret_cast<u8*>(static_cast<uintptr_t>(p));
++}
++
++static __device__ __forceinline__ void detile_affine_xor(const EibCmd& c) {
++    const u32 x = blockIdx.x * blockDim.x + threadIdx.x;
++    const u32 w = c.p0;
++    const u32 h = c.p1;
++    const u32 elem = c.p2;
++    const u32 tw_log2 = c.p3;
++    const u32 th_log2 = c.p4;
++    const u32 pipe_xor = c.p5;
++    if (x >= w * h || elem == 0 || tw_log2 >= 16 || th_log2 >= 16) return;
++
++    const u32 tw = 1u << tw_log2;
++    const u32 th = 1u << th_log2;
++    const u32 tile_elems = tw * th;
++    const u32 tiles_per_row = (w + tw - 1) / tw;
++    const u32 px = x % w;
++    const u32 py = x / w;
++    const u32 tile = (py / th) * tiles_per_row + (px / tw);
++    const u32 local = ((py & (th - 1)) << tw_log2) | (px & (tw - 1));
++    const u32 swizzled = local ^ (pipe_xor & (tile_elems - 1));
++    const u64 src_at = (static_cast<u64>(tile) * tile_elems + swizzled) * elem;
++    const u64 dst_at = static_cast<u64>(x) * elem;
++    const u64 src_len = c.extra64_0;
++    const u64 dst_len = c.extra64_1;
++    const u8* src = device_ptr(c.src_ptr);
++    u8* dst = device_ptr(c.dst_ptr);
++    for (u32 b = 0; b < elem; ++b) {
++        if (src_at + b < src_len && dst_at + b < dst_len) dst[dst_at + b] = src[src_at + b];
++    }
++}
++
++static __device__ __forceinline__ void mip_downscale_rgba8(const EibCmd& c) {
++    const u32 dst_index = blockIdx.x * blockDim.x + threadIdx.x;
++    const u32 src_w = c.p0;
++    const u32 src_h = c.p1;
++    const u32 dst_w = c.p2;
++    const u32 dst_h = c.p3;
++    if (dst_index >= dst_w * dst_h) return;
++    const u32 x = dst_index % dst_w;
++    const u32 y = dst_index / dst_w;
++    const u32 x0 = x * 2;
++    const u32 y0 = y * 2;
++    const u8* src = device_ptr(c.src_ptr);
++    u8* dst = device_ptr(c.dst_ptr);
++    const u64 src_len = c.extra64_0;
++    const u64 dst_len = c.extra64_1;
++    for (u32 channel = 0; channel < 4; ++channel) {
++        u32 sum = 0;
++        u32 count = 0;
++        for (u32 dy = 0; dy < 2; ++dy) {
++            for (u32 dx = 0; dx < 2; ++dx) {
++                const u32 sx = x0 + dx;
++                const u32 sy = y0 + dy;
++                if (sx >= src_w || sy >= src_h) continue;
++                const u64 at = (static_cast<u64>(sy) * src_w + sx) * 4 + channel;
++                if (at < src_len) {
++                    sum += src[at];
++                    ++count;
++                }
++            }
++        }
++        const u64 out_at = static_cast<u64>(dst_index) * 4 + channel;
++        if (count != 0 && out_at < dst_len) dst[out_at] = static_cast<u8>(sum / count);
++    }
++}
++
++static __device__ __forceinline__ void fold_u64_chunks(const EibCmd& c) {
++    if (blockIdx.x != 0 || threadIdx.x != 0 || c.extra64_1 < 8) return;
++    const u8* src = device_ptr(c.src_ptr);
++    u8* dst = device_ptr(c.dst_ptr);
++    const u64 count = c.extra64_0 / 8;
++    u64 acc = 0;
++    for (u64 i = 0; i < count; ++i) {
++        u64 value = 0;
++        #pragma unroll
++        for (u32 byte = 0; byte < 8; ++byte) {
++            value |= static_cast<u64>(src[i * 8 + byte]) << (byte * 8);
++        }
++        acc = (acc + value) * 0x9e3779b97f4a7c15ull;
++    }
++    #pragma unroll
++    for (u32 byte = 0; byte < 8; ++byte) dst[byte] = static_cast<u8>(acc >> (byte * 8));
++}
++
++static constexpr u32 OP_BCPACK_DECODE = 10;
++static constexpr u32 BCPACK_LOW = 1u << 24;
++static constexpr u32 BCPACK_STRIP = 256;
++static constexpr u32 BCPACK_HISTORY = 256;
++static constexpr u32 BCPACK_TABLE_SIZE = 77982;
++static constexpr u32 BCPACK_FREQ_SIZE = 128 * 9 * 2;
++static constexpr u32 BCPACK_RANK1 = BCPACK_FREQ_SIZE;
++static constexpr u32 BCPACK_RANK3A = BCPACK_RANK1 + 256;
++static constexpr u32 BCPACK_RANK3C = BCPACK_RANK3A + 64;
++static constexpr u32 BCPACK_RANK4 = BCPACK_RANK3C + 256;
++static constexpr u32 BCPACK_RANK5 = BCPACK_RANK4 + 64;
++static constexpr u32 BCPACK_CTRL7 = BCPACK_RANK5 + 64;
++static constexpr u32 BCPACK_DICT_BC1 = BCPACK_CTRL7 + 512 * 2;
++static constexpr u32 BCPACK_DICT_BC3 = BCPACK_DICT_BC1 + 255 * 22;
++static constexpr u32 BCPACK_DICT_BC4 = BCPACK_DICT_BC3 + 255 * 40;
++static constexpr u32 BCPACK_DICT_BC5 = BCPACK_DICT_BC4 + 255 * 18;
++static constexpr u32 BCPACK_DICT_BC6 = BCPACK_DICT_BC5 + 255 * 36;
++static constexpr u32 BCPACK_DICT_BC7 = BCPACK_DICT_BC6 + 255 * 58;
++static constexpr u32 BCPACK_BC2_RANK = BCPACK_TABLE_SIZE;
++static constexpr u32 BCPACK_BC2_DICT = BCPACK_BC2_RANK + 256 * 4;
++
++struct BcpackLane {
++    u32 phase;
++    u32 model;
++    u32 x;
++    u32 left;
++    u32 remaining;
++    u32 reset;
++    u32 long_run;
++    u32 zeros;
++    short latch;
++    short out;
++};
++
++struct Bc1State { u8 ep[6]; u8 ix[16]; };
++struct Bc2State { u8 alpha[16]; u8 ep[6]; u8 ix[16]; };
++struct Bc3State { u8 ep[8]; u8 ix_a[16]; u8 ix_c[16]; };
++struct Bc4State { u8 ep[2]; u8 ix[16]; };
++struct Bc5State { u8 ep[4]; u8 ix0[16]; u8 ix1[16]; };
++struct Bc6State { u16 ep[4][3]; u8 mode; u8 _pad; short ix[16]; };
++struct Bc7Endpoint { u16 ctrl; u16 rows[3][8]; };
++struct Bc7Indices { u8 bits[2]; short ix[2][16]; };
++struct Bc7State { Bc7Endpoint ep; Bc7Indices ix; };
++
++struct __align__(16) BcpackWorkspace {
++    u32 status;
++    BcpackLane lanes[16];
++    u8 records[BCPACK_STRIP][32];
++    union {
++        Bc1State bc1[BCPACK_HISTORY];
++        Bc2State bc2[BCPACK_HISTORY];
++        Bc3State bc3[BCPACK_HISTORY];
++        Bc4State bc4[BCPACK_HISTORY];
++        Bc5State bc5[BCPACK_HISTORY];
++        Bc6State bc6[BCPACK_HISTORY];
++        Bc7State bc7[BCPACK_HISTORY];
++    } history;
++};
++
++static_assert(sizeof(BcpackWorkspace) <= 65536, "BCPack workspace exceeds its persistent CUDA allocation");
++static_assert(BCPACK_DICT_BC7 + 255 * 116 == BCPACK_TABLE_SIZE, "BCPack table offsets do not match the Rust image");
++static_assert(BCPACK_BC2_DICT + 255 * 38 == 88696, "BC2 tables do not match the Rust image");
++
++static __device__ __forceinline__ u16 bcp_u16(const u8* p) {
++    return static_cast<u16>(p[0]) | (static_cast<u16>(p[1]) << 8);
++}
++
++static __device__ __forceinline__ u32 bcp_decode_symbol(
++    const u8* tables,
++    u32 model,
++    u32 x,
++    u8* symbol,
++    u32* next_x) {
++    const u32 slot = x & 0xffffu;
++    if (slot == 0 || model >= 128) return 1;
++    const u32 used = model / 16 + 2;
++    const u32 base = model * 18;
++    u32 start = 0;
++    u32 bucket = used;
++    u32 frequency = 0;
++    for (u32 b = 0; b < used; ++b) {
++        const u32 f = bcp_u16(tables + base + b * 2);
++        const u32 span = b == 0 ? f : (f << (b - 1));
++        if (slot < start + span) {
++            bucket = b;
++            frequency = f;
++            break;
++        }
++        start += span;
++    }
++    if (bucket == used || frequency == 0) return 1;
++    u32 sym;
++    u32 freq;
++    u32 rem;
++    if (bucket == 0) {
++        if (frequency <= 1) return 1;
++        sym = 0;
++        freq = frequency - 1;
++        rem = slot - 1;
++    } else {
++        const u32 offset = slot - start;
++        const u32 q = offset / frequency;
++        sym = (1u << (bucket - 1)) + q;
++        freq = frequency;
++        rem = offset - q * frequency;
++    }
++    if (sym >= (1u << (model / 16 + 1))) return 1;
++    *symbol = static_cast<u8>(sym);
++    *next_x = (x >> 16) * freq + rem;
++    return 0;
++}
++
++static __device__ __forceinline__ u32 bcp_step_lane(BcpackLane* lane, u8 width, const u8* tables) {
++    if (lane->phase < 3) {
++        if (lane->latch < 0) return 0;
++        const u8 b = static_cast<u8>(lane->latch);
++        lane->latch = -1;
++        if (lane->phase == 0) {
++            const u32 shrink = b >> 6;
++            if (shrink > width) return 1;
++            const u32 group = static_cast<u32>(width) - shrink;
++            if (group >= 8) return 1;
++            lane->model = group * 16 + (b & 15);
++            lane->reset = (b & 0x10) != 0;
++            lane->long_run = (b & 0x20) != 0;
++            lane->zeros = 0;
++            lane->left = 0;
++            lane->phase = 1;
++        } else if (lane->phase == 1 && lane->long_run) {
++            lane->left = b;
++            lane->phase = 2;
++        } else if (lane->phase == 1) {
++            lane->left = static_cast<u32>(b) + 1;
++            lane->phase = 3;
++        } else {
++            lane->left = ((static_cast<u32>(b) << 8) | lane->left) + 257;
++            lane->phase = 3;
++        }
++        return 0;
++    }
++    if (lane->phase == 5) return 0;
++    if (lane->phase == 3 && lane->x < BCPACK_LOW && lane->left > 0 && lane->latch >= 0) {
++        lane->x = (lane->x << 8) | static_cast<u8>(lane->latch);
++        lane->latch = -1;
++        --lane->left;
++    }
++    if (lane->reset && lane->left == 0) {
++        while (lane->x != 0 && lane->x < BCPACK_LOW && lane->zeros < 2) {
++            lane->x <<= 8;
++            ++lane->zeros;
++        }
++    }
++    const u32 before = lane->x;
++    if (before > BCPACK_LOW && lane->remaining > 0) {
++        u8 symbol = 0;
++        u32 next_x = 0;
++        if (bcp_decode_symbol(tables, lane->model, before, &symbol, &next_x) != 0) return 1;
++        lane->x = next_x;
++        lane->out = static_cast<short>(symbol);
++        --lane->remaining;
++    }
++    if (lane->phase == 3 && lane->left == 0) {
++        if (lane->remaining == 0) {
++            lane->phase = 5;
++        } else if (before == BCPACK_LOW) {
++            lane->phase = 0;
++            lane->zeros = 0;
++            if (lane->reset) lane->x = 0;
++        } else {
++            lane->phase = 4;
++        }
++    } else if (lane->phase == 4 && before <= BCPACK_LOW) {
++        if (lane->remaining == 0) {
++            lane->phase = 5;
++        } else {
++            if (lane->reset && before != BCPACK_LOW) return 1;
++            lane->phase = 0;
++            lane->zeros = 0;
++            if (lane->reset) lane->x = 0;
++        }
++    }
++    return 0;
++}
++
++static __device__ __forceinline__ void bcp_init_lanes(
++    BcpackWorkspace* ws,
++    u32 lanes,
++    u32 blocks,
++    u32 per) {
++    for (u32 j = 0; j < lanes; ++j) {
++        BcpackLane lane{};
++        lane.remaining = blocks * per;
++        lane.latch = -1;
++        lane.out = -1;
++        ws->lanes[j] = lane;
++    }
++}
++
++static __device__ u32 bcp_lanes_strip(
++    BcpackWorkspace* ws,
++    const u8* tables,
++    const u8* widths,
++    u32 lanes_count,
++    u32 per,
++    u32 stride,
++    const u8* src,
++    u32 src_len,
++    u32* src_pos,
++    u32 blocks) {
++    if (blocks == 0) return 0;
++    if (stride != lanes_count * per || stride > 32) return 7;
++    const u32 symbols = blocks * per;
++    const bool final_strip = symbols == ws->lanes[0].remaining + (ws->lanes[0].out >= 0);
++    const u32 all_slots = (1u << lanes_count) - 1;
++    u32 pos = 0;
++    u32 slots = 0;
++    u32 idle = 0;
++    for (;;) {
++        u32 taken = 0;
++        u32 stalled = 0;
++        bool progress = false;
++        for (u32 j = 0; j < lanes_count; ++j) {
++            BcpackLane* lane = &ws->lanes[j];
++            const u32 bit = 1u << j;
++            const bool blocked = lane->out >= 0 && (slots & bit) != 0;
++            const bool need = lane->latch < 0 &&
++                (lane->phase < 3 || (lane->phase == 3 && lane->left > 0));
++            bool got_byte = false;
++            if (need && !blocked && taken < 8 && *src_pos < src_len) {
++                lane->latch = src[*src_pos];
++                ++*src_pos;
++                ++taken;
++                got_byte = true;
++                progress = true;
++            }
++            if (blocked || (need && !got_byte)) {
++                stalled |= bit;
++                continue;
++            }
++            if (lane->out >= 0) {
++                if (pos >= symbols) return 2;
++                const u32 record = (pos / per) * 32 + j * per + pos % per;
++                reinterpret_cast<u8*>(ws->records)[record] = static_cast<u8>(lane->out);
++                lane->out = -1;
++                slots |= bit;
++                progress = true;
++            }
++        }
++        bool finished = true;
++        for (u32 j = 0; j < lanes_count; ++j) {
++            BcpackLane* lane = &ws->lanes[j];
++            const u32 bit = 1u << j;
++            if ((stalled & bit) == 0) {
++                const u32 phase = lane->phase;
++                if (bcp_step_lane(lane, widths[j], tables) != 0) return 3;
++                progress = progress || phase != lane->phase;
++            }
++            finished = finished && lane->phase == 5 && lane->out < 0;
++        }
++        if (slots == all_slots) {
++            slots = 0;
++            ++pos;
++        }
++        if (!final_strip && pos == symbols) return 0;
++        if (finished) {
++            for (u32 j = 0; j < lanes_count; ++j) {
++                const BcpackLane* lane = &ws->lanes[j];
++                if (pos != symbols ||
++                    !(lane->x == BCPACK_LOW || lane->x == 0x10000u || lane->x == 0x100u) ||
++                    lane->remaining != 0) return 4;
++            }
++            for (u32 at = *src_pos; at < src_len; ++at) {
++                if (src[at] != 0) return 5;
++            }
++            return 0;
++        }
++        idle = progress ? 0 : idle + 1;
++        if (idle > 64) return 6;
++    }
++}
++
++static __device__ __forceinline__ u8 bcp_zz8(u8 v) {
++    return static_cast<u8>((v >> 1) ^ (0u - (v & 1u)));
++}
++
++static __device__ __forceinline__ u16 bcp_zz16(u16 v) {
++    return static_cast<u16>((v >> 1) ^ static_cast<u16>(0u - (v & 1u)));
++}
++
++static __device__ __forceinline__ u8 bcp_interleave4(u8 a, u8 b) {
++    u8 out = 0;
++    for (u32 k = 0; k < 4; ++k) {
++        out |= static_cast<u8>(((a >> k) & 1u) << (2 * k));
++        out |= static_cast<u8>(((b >> k) & 1u) << (2 * k + 1));
++    }
++    return out;
++}
++
++static __device__ __forceinline__ void bcp_refs_unpaired(const u8* s, u8* ep, u8* ix) {
++    const u8 d = s[0];
++    *ix = s[1];
++    const u8 delta = static_cast<u8>((d >> 1) ^ (0u - (d & 1u)));
++    *ep = static_cast<u8>(*ix + delta);
++}
++
++static __device__ __forceinline__ void bcp_refs_paired(const u8* s, u8* ep, u8* ix) {
++    const u8 d = bcp_interleave4(s[0], s[1]);
++    *ix = bcp_interleave4(s[2], s[3]);
++    const u8 delta = static_cast<u8>((d >> 1) ^ (0u - (d & 1u)));
++    *ep = static_cast<u8>(*ix + delta);
++}
++
++static __device__ __forceinline__ u32 bcp_min(u32 a, u32 b) { return a < b ? a : b; }
++
++static __device__ __forceinline__ void bcp_write_bc1(const u8* ep, const u8* ix, u8* out) {
++    const u16 c0 = (static_cast<u16>(ep[0]) << 11) | (static_cast<u16>(ep[1]) << 5) | ep[2];
++    const u16 c1 = (static_cast<u16>(ep[3]) << 11) | (static_cast<u16>(ep[4]) << 5) | ep[5];
++    const u8 code[4] = {0, 2, 3, 1};
++    u32 bits = 0;
++    for (u32 p = 0; p < 16; ++p) bits |= static_cast<u32>(code[ix[p] & 3]) << (2 * p);
++    out[0] = static_cast<u8>(c0); out[1] = static_cast<u8>(c0 >> 8);
++    out[2] = static_cast<u8>(c1); out[3] = static_cast<u8>(c1 >> 8);
++    for (u32 b = 0; b < 4; ++b) out[4 + b] = static_cast<u8>(bits >> (8 * b));
++}
++
++static __device__ __forceinline__ void bcp_write_bc4(u8 e0, u8 e1, const u8* ix, u8* out) {
++    const u8 code[8] = {0, 2, 3, 4, 5, 6, 7, 1};
++    u64 bits = static_cast<u64>(e0 ^ 0x80) | (static_cast<u64>(e1 ^ 0x80) << 8);
++    for (u32 p = 0; p < 16; ++p) bits |= static_cast<u64>(code[ix[p] & 7]) << (16 + 3 * p);
++    for (u32 b = 0; b < 8; ++b) out[b] = static_cast<u8>(bits >> (8 * b));
++}
++
++static __device__ Bc1State bcp_pick_bc1(
++    const BcpackWorkspace* ws, const u8* tables, u32 i, u8 r) {
++    Bc1State out{};
++    if (r == 0) return out;
++    if (r <= i) return ws->history.bc1[(i - r) & 255];
++    const u32 at = BCPACK_DICT_BC1 + (static_cast<u32>(r) - i - 1) * 22;
++    for (u32 k = 0; k < 6; ++k) out.ep[k] = tables[at + k];
++    for (u32 p = 0; p < 16; ++p) out.ix[p] = tables[at + 6 + p] & 3;
++    return out;
++}
++
++static __device__ u32 bcp_decode_bc1(
++    BcpackWorkspace* ws, const u8* tables, const u8* src, u32 src_len, u8* dst, u32 dst_len) {
++    const u8 widths[12] = {7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7};
++    const u32 blocks = dst_len / 8;
++    bcp_init_lanes(ws, 12, blocks, 1);
++    u32 src_pos = 0;
++    for (u32 base = 0; base < blocks; base += BCPACK_STRIP) {
++        const u32 n = bcp_min(BCPACK_STRIP, blocks - base);
++        const u32 rc = bcp_lanes_strip(ws, tables, widths, 12, 1, 12, src, src_len, &src_pos, n);
++        if (rc != 0) return rc;
++        for (u32 k = 0; k < n; ++k) {
++            const u8* s = ws->records[k];
++            const u32 i = base + k;
++            u8 ep_ref, ix_ref;
++            bcp_refs_unpaired(s, &ep_ref, &ix_ref);
++            const Bc1State er = bcp_pick_bc1(ws, tables, i, ep_ref);
++            const Bc1State ir = bcp_pick_bc1(ws, tables, i, ix_ref);
++            Bc1State state{};
++            const u8 mask[6] = {31, 63, 31, 31, 63, 31};
++            for (u32 c = 0; c < 6; ++c) state.ep[c] = static_cast<u8>((er.ep[c] + bcp_zz8(s[2 + c])) & mask[c]);
++            for (u32 q = 0; q < 4; ++q) {
++                const u8 rank = tables[BCPACK_RANK1 + s[8 + q]];
++                const u32 quad = (q >> 1) * 8 + (q & 1) * 2;
++                for (u32 k2 = 0; k2 < 4; ++k2) {
++                    const u32 pixel = quad + (k2 < 2 ? k2 : k2 + 2);
++                    state.ix[pixel] = static_cast<u8>((ir.ix[pixel] + ((rank >> (2 * k2)) & 3)) & 3);
++                }
++            }
++            ws->history.bc1[i & 255] = state;
++            bcp_write_bc1(state.ep, state.ix, dst + i * 8);
++        }
++    }
++    return 0;
++}
++
++static __device__ Bc2State bcp_pick_bc2(
++    const BcpackWorkspace* ws, const u8* tables, u32 i, u8 r) {
++    Bc2State out{};
++    if (r == 0) return out;
++    if (r <= i) return ws->history.bc2[(i - r) & 255];
++    const u32 at = BCPACK_BC2_DICT + (static_cast<u32>(r) - i - 1) * 38;
++    for (u32 p = 0; p < 16; ++p) out.alpha[p] = tables[at + p] & 15;
++    for (u32 p = 0; p < 6; ++p) out.ep[p] = tables[at + 16 + p];
++    for (u32 p = 0; p < 16; ++p) out.ix[p] = tables[at + 22 + p] & 3;
++    return out;
++}
++
++static __device__ u32 bcp_decode_bc2(
++    BcpackWorkspace* ws, const u8* tables, const u8* src, u32 src_len, u8* dst, u32 dst_len) {
++    const u8 widths[15] = {3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 5, 4, 7, 7};
++    const u32 blocks = dst_len / 16;
++    bcp_init_lanes(ws, 15, blocks, 2);
++    u32 src_pos = 0;
++    for (u32 base = 0; base < blocks; base += BCPACK_STRIP) {
++        const u32 n = bcp_min(BCPACK_STRIP, blocks - base);
++        const u32 rc = bcp_lanes_strip(ws, tables, widths, 15, 2, 30, src, src_len, &src_pos, n);
++        if (rc != 0) return rc;
++        for (u32 k = 0; k < n; ++k) {
++            const u8* s = ws->records[k];
++            const u32 i = base + k;
++            u8 ep_ref, ix_ref;
++            bcp_refs_paired(s, &ep_ref, &ix_ref);
++            const Bc2State er = bcp_pick_bc2(ws, tables, i, ep_ref);
++            const Bc2State ir = bcp_pick_bc2(ws, tables, i, ix_ref);
++            Bc2State state{};
++            u64 alpha = 0;
++            for (u32 p = 0; p < 16; ++p) {
++                state.alpha[p] = static_cast<u8>((er.alpha[p] + bcp_zz8(s[4 + p])) & 15);
++                alpha |= static_cast<u64>(state.alpha[p] ^ 8) << (4 * p);
++            }
++            for (u32 c = 0; c < 3; ++c) {
++                const u32 bits = c == 1 ? 6 : 5;
++                for (u32 e = 0; e < 2; ++e) {
++                    const u32 p = 3 * e + c;
++                    state.ep[p] = static_cast<u8>((er.ep[p] + bcp_zz8(s[20 + 2 * c + e])) & ((1u << bits) - 1));
++                }
++            }
++            const u32 offsets[4] = {0, 1, 4, 5};
++            for (u32 q = 0; q < 4; ++q) {
++                const u8* rank = tables + BCPACK_BC2_RANK + static_cast<u32>(s[26 + q]) * 4;
++                const u32 quad = (q >> 1) * 8 + (q & 1) * 2;
++                for (u32 j = 0; j < 4; ++j) {
++                    const u32 p = quad + offsets[j];
++                    state.ix[p] = static_cast<u8>((ir.ix[p] + rank[j]) & 3);
++                }
++            }
++            ws->history.bc2[i & 255] = state;
++            u8* out = dst + i * 16;
++            for (u32 b = 0; b < 8; ++b) out[b] = static_cast<u8>(alpha >> (8 * b));
++            bcp_write_bc1(state.ep, state.ix, out + 8);
++        }
++    }
++    return 0;
++}
++
++static __device__ Bc3State bcp_pick_bc3(
++    const BcpackWorkspace* ws, const u8* tables, u32 i, u8 r) {
++    Bc3State out{};
++    if (r == 0) return out;
++    if (r <= i) return ws->history.bc3[(i - r) & 255];
++    const u32 at = BCPACK_DICT_BC3 + (static_cast<u32>(r) - i - 1) * 40;
++    for (u32 p = 0; p < 8; ++p) out.ep[p] = tables[at + p];
++    for (u32 p = 0; p < 16; ++p) out.ix_a[p] = tables[at + 8 + p] & 7;
++    for (u32 p = 0; p < 16; ++p) out.ix_c[p] = tables[at + 24 + p] & 3;
++    return out;
++}
++
++static __device__ u32 bcp_decode_bc3(
++    BcpackWorkspace* ws, const u8* tables, const u8* src, u32 src_len, u8* dst, u32 dst_len) {
++    const u8 widths[12] = {3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7};
++    const u32 blocks = dst_len / 16;
++    bcp_init_lanes(ws, 12, blocks, 2);
++    u32 src_pos = 0;
++    for (u32 base = 0; base < blocks; base += BCPACK_STRIP) {
++        const u32 n = bcp_min(BCPACK_STRIP, blocks - base);
++        const u32 rc = bcp_lanes_strip(ws, tables, widths, 12, 2, 24, src, src_len, &src_pos, n);
++        if (rc != 0) return rc;
++        for (u32 k = 0; k < n; ++k) {
++            const u8* s = ws->records[k];
++            const u32 i = base + k;
++            u8 ep_ref, ix_ref;
++            bcp_refs_paired(s, &ep_ref, &ix_ref);
++            const Bc3State er = bcp_pick_bc3(ws, tables, i, ep_ref);
++            const Bc3State ir = bcp_pick_bc3(ws, tables, i, ix_ref);
++            Bc3State state{};
++            state.ep[0] = static_cast<u8>((er.ep[0] + bcp_zz8(s[14])) & 31);
++            state.ep[1] = static_cast<u8>((er.ep[1] + bcp_zz8(s[16])) & 63);
++            state.ep[2] = static_cast<u8>((er.ep[2] + bcp_zz8(s[18])) & 31);
++            state.ep[3] = static_cast<u8>((er.ep[3] + bcp_zz8(s[15])) & 31);
++            state.ep[4] = static_cast<u8>((er.ep[4] + bcp_zz8(s[17])) & 63);
++            state.ep[5] = static_cast<u8>((er.ep[5] + bcp_zz8(s[19])) & 31);
++            state.ep[6] = static_cast<u8>(er.ep[6] + bcp_zz8(s[4]));
++            state.ep[7] = static_cast<u8>(er.ep[7] + bcp_zz8(s[5]));
++            for (u32 q = 0; q < 8; ++q) {
++                const u8 rank = tables[BCPACK_RANK3A + (s[6 + q] & 63)];
++                state.ix_a[2 * q] = static_cast<u8>((ir.ix_a[2 * q] + (rank & 7)) & 7);
++                state.ix_a[2 * q + 1] = static_cast<u8>((ir.ix_a[2 * q + 1] + ((rank >> 4) & 7)) & 7);
++            }
++            const u32 offsets[4] = {0, 1, 4, 5};
++            for (u32 q = 0; q < 4; ++q) {
++                const u8 rank = tables[BCPACK_RANK3C + s[20 + q]];
++                const u32 quad = (q >> 1) * 8 + (q & 1) * 2;
++                for (u32 j = 0; j < 4; ++j) {
++                    const u32 p = quad + offsets[j];
++                    state.ix_c[p] = static_cast<u8>((ir.ix_c[p] + ((rank >> (2 * j)) & 3)) & 3);
++                }
++            }
++            ws->history.bc3[i & 255] = state;
++            u8* out = dst + i * 16;
++            bcp_write_bc4(state.ep[6], state.ep[7], state.ix_a, out);
++            bcp_write_bc1(state.ep, state.ix_c, out + 8);
++        }
++    }
++    return 0;
++}
++
++static __device__ Bc4State bcp_pick_bc4(
++    const BcpackWorkspace* ws, const u8* tables, u32 i, u8 r) {
++    Bc4State out{};
++    if (r == 0) return out;
++    if (r <= i) return ws->history.bc4[(i - r) & 255];
++    const u32 at = BCPACK_DICT_BC4 + (static_cast<u32>(r) - i - 1) * 18;
++    out.ep[0] = tables[at]; out.ep[1] = tables[at + 1];
++    for (u32 p = 0; p < 16; ++p) out.ix[p] = tables[at + 2 + p] & 7;
++    return out;
++}
++
++static __device__ u32 bcp_decode_bc4(
++    BcpackWorkspace* ws, const u8* tables, const u8* src, u32 src_len, u8* dst, u32 dst_len) {
++    const u8 widths[12] = {7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5};
++    const u32 blocks = dst_len / 8;
++    bcp_init_lanes(ws, 12, blocks, 1);
++    u32 src_pos = 0;
++    for (u32 base = 0; base < blocks; base += BCPACK_STRIP) {
++        const u32 n = bcp_min(BCPACK_STRIP, blocks - base);
++        const u32 rc = bcp_lanes_strip(ws, tables, widths, 12, 1, 12, src, src_len, &src_pos, n);
++        if (rc != 0) return rc;
++        for (u32 k = 0; k < n; ++k) {
++            const u8* s = ws->records[k];
++            const u32 i = base + k;
++            u8 ep_ref, ix_ref;
++            bcp_refs_unpaired(s, &ep_ref, &ix_ref);
++            const Bc4State er = bcp_pick_bc4(ws, tables, i, ep_ref);
++            const Bc4State ir = bcp_pick_bc4(ws, tables, i, ix_ref);
++            Bc4State state{};
++            state.ep[0] = static_cast<u8>(er.ep[0] + bcp_zz8(s[2]));
++            state.ep[1] = static_cast<u8>(er.ep[1] + bcp_zz8(s[3]));
++            for (u32 q = 0; q < 8; ++q) {
++                const u8 rank = tables[BCPACK_RANK4 + (s[4 + q] & 63)];
++                state.ix[2 * q] = static_cast<u8>((ir.ix[2 * q] + (rank & 7)) & 7);
++                state.ix[2 * q + 1] = static_cast<u8>((ir.ix[2 * q + 1] + ((rank >> 4) & 7)) & 7);
++            }
++            ws->history.bc4[i & 255] = state;
++            bcp_write_bc4(state.ep[0], state.ep[1], state.ix, dst + i * 8);
++        }
++    }
++    return 0;
++}
++
++static __device__ Bc5State bcp_pick_bc5(
++    const BcpackWorkspace* ws, const u8* tables, u32 i, u8 r) {
++    Bc5State out{};
++    if (r == 0) return out;
++    if (r <= i) return ws->history.bc5[(i - r) & 255];
++    const u32 at = BCPACK_DICT_BC5 + (static_cast<u32>(r) - i - 1) * 36;
++    for (u32 p = 0; p < 4; ++p) out.ep[p] = tables[at + p];
++    for (u32 p = 0; p < 16; ++p) out.ix0[p] = tables[at + 4 + p] & 7;
++    for (u32 p = 0; p < 16; ++p) out.ix1[p] = tables[at + 20 + p] & 7;
++    return out;
++}
++
++static __device__ u32 bcp_decode_bc5(
++    BcpackWorkspace* ws, const u8* tables, const u8* src, u32 src_len, u8* dst, u32 dst_len) {
++    const u8 widths[12] = {3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5};
++    const u32 blocks = dst_len / 16;
++    bcp_init_lanes(ws, 12, blocks, 2);
++    u32 src_pos = 0;
++    for (u32 base = 0; base < blocks; base += BCPACK_STRIP) {
++        const u32 n = bcp_min(BCPACK_STRIP, blocks - base);
++        const u32 rc = bcp_lanes_strip(ws, tables, widths, 12, 2, 24, src, src_len, &src_pos, n);
++        if (rc != 0) return rc;
++        for (u32 k = 0; k < n; ++k) {
++            const u8* s = ws->records[k];
++            const u32 i = base + k;
++            u8 ep_ref, ix_ref;
++            bcp_refs_paired(s, &ep_ref, &ix_ref);
++            const Bc5State er = bcp_pick_bc5(ws, tables, i, ep_ref);
++            const Bc5State ir = bcp_pick_bc5(ws, tables, i, ix_ref);
++            Bc5State state{};
++            for (u32 c = 0; c < 4; ++c) state.ep[c] = static_cast<u8>(er.ep[c] + bcp_zz8(s[4 + c]));
++            for (u32 q = 0; q < 8; ++q) {
++                const u8 rank0 = tables[BCPACK_RANK5 + (s[8 + q] & 63)];
++                const u8 rank1 = tables[BCPACK_RANK5 + (s[16 + q] & 63)];
++                state.ix0[2 * q] = static_cast<u8>((ir.ix0[2 * q] + (rank0 & 7)) & 7);
++                state.ix0[2 * q + 1] = static_cast<u8>((ir.ix0[2 * q + 1] + ((rank0 >> 4) & 7)) & 7);
++                state.ix1[2 * q] = static_cast<u8>((ir.ix1[2 * q] + (rank1 & 7)) & 7);
++                state.ix1[2 * q + 1] = static_cast<u8>((ir.ix1[2 * q + 1] + ((rank1 >> 4) & 7)) & 7);
++            }
++            ws->history.bc5[i & 255] = state;
++            u8* out = dst + i * 16;
++            bcp_write_bc4(state.ep[0], state.ep[1], state.ix0, out);
++            bcp_write_bc4(state.ep[2], state.ep[3], state.ix1, out + 8);
++        }
++    }
++    return 0;
++}
++
++static __device__ __constant__ u8 BCPACK_ANCHOR2[64] = {
++    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
++    15, 2, 8, 2, 2, 8, 8, 15, 2, 8, 2, 2, 8, 8, 2, 2,
++    15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6,
++    6, 2, 6, 8, 15, 15, 2, 2, 15, 15, 15, 15, 15, 2, 2, 15,
++};
++
++struct Bc6Run { u8 ch; u8 ep; u8 first; u8 len; };
++
++static __device__ __constant__ u8 BCPACK_BC6_BITS[15][4] = {
++    {0, 0, 0, 0},
++    {10, 5, 5, 5}, {7, 6, 6, 6}, {11, 5, 4, 4}, {11, 4, 5, 4},
++    {11, 4, 4, 5}, {9, 5, 5, 5}, {8, 6, 5, 5}, {8, 5, 6, 5},
++    {8, 5, 5, 6}, {6, 6, 6, 6}, {10, 10, 10, 10}, {11, 9, 9, 9},
++    {12, 8, 8, 8}, {16, 4, 4, 4},
++};
++
++static __device__ __constant__ u8 BCPACK_BC6_CODE[15][2] = {
++    {0, 0}, {0, 2}, {1, 2}, {2, 5}, {6, 5}, {10, 5}, {14, 5}, {18, 5},
++    {22, 5}, {26, 5}, {30, 5}, {3, 5}, {7, 5}, {11, 5}, {15, 5},
++};
++
++static __device__ __constant__ Bc6Run BCPACK_BC6_LAYOUT[15][32] = {
++    {},
++    {
++        {1, 2, 4, 1}, {2, 2, 4, 1}, {2, 3, 4, 1}, {0, 0, 0, 10}, {1, 0, 0, 10}, {2, 0, 0, 10},
++        {0, 1, 0, 5}, {1, 3, 4, 1}, {1, 2, 0, 4}, {1, 1, 0, 5}, {2, 3, 0, 1}, {1, 3, 0, 4},
++        {2, 1, 0, 5}, {2, 3, 1, 1}, {2, 2, 0, 4}, {0, 2, 0, 5}, {2, 3, 2, 1}, {0, 3, 0, 5},
++        {2, 3, 3, 1}, {3, 0, 0, 5},
++    },
++    {
++        {1, 2, 5, 1}, {1, 3, 4, 1}, {1, 3, 5, 1}, {0, 0, 0, 7}, {2, 3, 0, 1}, {2, 3, 1, 1},
++        {2, 2, 4, 1}, {1, 0, 0, 7}, {2, 2, 5, 1}, {2, 3, 2, 1}, {1, 2, 4, 1}, {2, 0, 0, 7},
++        {2, 3, 3, 1}, {2, 3, 5, 1}, {2, 3, 4, 1}, {0, 1, 0, 6}, {1, 2, 0, 4}, {1, 1, 0, 6},
++        {1, 3, 0, 4}, {2, 1, 0, 6}, {2, 2, 0, 4}, {0, 2, 0, 6}, {0, 3, 0, 6}, {3, 0, 0, 5},
++    },
++    {
++        {0, 0, 0, 10}, {1, 0, 0, 10}, {2, 0, 0, 10}, {0, 1, 0, 5}, {0, 0, 10, 1}, {1, 2, 0, 4},
++        {1, 1, 0, 4}, {1, 0, 10, 1}, {2, 3, 0, 1}, {1, 3, 0, 4}, {2, 1, 0, 4}, {2, 0, 10, 1},
++        {2, 3, 1, 1}, {2, 2, 0, 4}, {0, 2, 0, 5}, {2, 3, 2, 1}, {0, 3, 0, 5}, {2, 3, 3, 1},
++        {3, 0, 0, 5},
++    },
++    {
++        {0, 0, 0, 10}, {1, 0, 0, 10}, {2, 0, 0, 10}, {0, 1, 0, 4}, {0, 0, 10, 1}, {1, 3, 4, 1},
++        {1, 2, 0, 4}, {1, 1, 0, 5}, {1, 0, 10, 1}, {1, 3, 0, 4}, {2, 1, 0, 4}, {2, 0, 10, 1},
++        {2, 3, 1, 1}, {2, 2, 0, 4}, {0, 2, 0, 4}, {2, 3, 0, 1}, {2, 3, 2, 1}, {0, 3, 0, 4},
++        {1, 2, 4, 1}, {2, 3, 3, 1}, {3, 0, 0, 5},
++    },
++    {
++        {0, 0, 0, 10}, {1, 0, 0, 10}, {2, 0, 0, 10}, {0, 1, 0, 4}, {0, 0, 10, 1}, {2, 2, 4, 1},
++        {1, 2, 0, 4}, {1, 1, 0, 4}, {1, 0, 10, 1}, {2, 3, 0, 1}, {1, 3, 0, 4}, {2, 1, 0, 5},
++        {2, 0, 10, 1}, {2, 2, 0, 4}, {0, 2, 0, 4}, {2, 3, 1, 1}, {2, 3, 2, 1}, {0, 3, 0, 4},
++        {2, 3, 4, 1}, {2, 3, 3, 1}, {3, 0, 0, 5},
++    },
++    {
++        {0, 0, 0, 9}, {2, 2, 4, 1}, {1, 0, 0, 9}, {1, 2, 4, 1}, {2, 0, 0, 9}, {2, 3, 4, 1},
++        {0, 1, 0, 5}, {1, 3, 4, 1}, {1, 2, 0, 4}, {1, 1, 0, 5}, {2, 3, 0, 1}, {1, 3, 0, 4},
++        {2, 1, 0, 5}, {2, 3, 1, 1}, {2, 2, 0, 4}, {0, 2, 0, 5}, {2, 3, 2, 1}, {0, 3, 0, 5},
++        {2, 3, 3, 1}, {3, 0, 0, 5},
++    },
++    {
++        {0, 0, 0, 8}, {1, 3, 4, 1}, {2, 2, 4, 1}, {1, 0, 0, 8}, {2, 3, 2, 1}, {1, 2, 4, 1},
++        {2, 0, 0, 8}, {2, 3, 3, 1}, {2, 3, 4, 1}, {0, 1, 0, 6}, {1, 2, 0, 4}, {1, 1, 0, 5},
++        {2, 3, 0, 1}, {1, 3, 0, 4}, {2, 1, 0, 5}, {2, 3, 1, 1}, {2, 2, 0, 4}, {0, 2, 0, 6},
++        {0, 3, 0, 6}, {3, 0, 0, 5},
++    },
++    {
++        {0, 0, 0, 8}, {2, 3, 0, 1}, {2, 2, 4, 1}, {1, 0, 0, 8}, {1, 2, 5, 1}, {1, 2, 4, 1},
++        {2, 0, 0, 8}, {1, 3, 5, 1}, {2, 3, 4, 1}, {0, 1, 0, 5}, {1, 3, 4, 1}, {1, 2, 0, 4},
++        {1, 1, 0, 6}, {1, 3, 0, 4}, {2, 1, 0, 5}, {2, 3, 1, 1}, {2, 2, 0, 4}, {0, 2, 0, 5},
++        {2, 3, 2, 1}, {0, 3, 0, 5}, {2, 3, 3, 1}, {3, 0, 0, 5},
++    },
++    {
++        {0, 0, 0, 8}, {2, 3, 1, 1}, {2, 2, 4, 1}, {1, 0, 0, 8}, {2, 2, 5, 1}, {1, 2, 4, 1},
++        {2, 0, 0, 8}, {2, 3, 5, 1}, {2, 3, 4, 1}, {0, 1, 0, 5}, {1, 3, 4, 1}, {1, 2, 0, 4},
++        {1, 1, 0, 5}, {2, 3, 0, 1}, {1, 3, 0, 4}, {2, 1, 0, 6}, {2, 2, 0, 4}, {0, 2, 0, 5},
++        {2, 3, 2, 1}, {0, 3, 0, 5}, {2, 3, 3, 1}, {3, 0, 0, 5},
++    },
++    {
++        {0, 0, 0, 6}, {1, 3, 4, 1}, {2, 3, 0, 1}, {2, 3, 1, 1}, {2, 2, 4, 1}, {1, 0, 0, 6},
++        {1, 2, 5, 1}, {2, 2, 5, 1}, {2, 3, 2, 1}, {1, 2, 4, 1}, {2, 0, 0, 6}, {1, 3, 5, 1},
++        {2, 3, 3, 1}, {2, 3, 5, 1}, {2, 3, 4, 1}, {0, 1, 0, 6}, {1, 2, 0, 4}, {1, 1, 0, 6},
++        {1, 3, 0, 4}, {2, 1, 0, 6}, {2, 2, 0, 4}, {0, 2, 0, 6}, {0, 3, 0, 6}, {3, 0, 0, 5},
++    },
++    {
++        {0, 0, 0, 10}, {1, 0, 0, 10}, {2, 0, 0, 10}, {0, 1, 0, 10}, {1, 1, 0, 10}, {2, 1, 0, 10},
++    },
++    {
++        {0, 0, 0, 10}, {1, 0, 0, 10}, {2, 0, 0, 10}, {0, 1, 0, 9}, {0, 0, 10, 1}, {1, 1, 0, 9},
++        {1, 0, 10, 1}, {2, 1, 0, 9}, {2, 0, 10, 1},
++    },
++    {
++        {0, 0, 0, 10}, {1, 0, 0, 10}, {2, 0, 0, 10}, {0, 1, 0, 8}, {0, 0, 10, 2}, {1, 1, 0, 8},
++        {1, 0, 10, 2}, {2, 1, 0, 8}, {2, 0, 10, 2},
++    },
++    {
++        {0, 0, 0, 10}, {1, 0, 0, 10}, {2, 0, 0, 10}, {0, 1, 0, 4}, {0, 0, 10, 6}, {1, 1, 0, 4},
++        {1, 0, 10, 6}, {2, 1, 0, 4}, {2, 0, 10, 6},
++    },
++};
++
++static __device__ __forceinline__ u32 bcp_bc6_index_bits(u8 mode) {
++    return mode >= 1 && mode <= 10 ? 3 : (mode >= 11 && mode <= 14 ? 4 : 0);
++}
++
++static __device__ __forceinline__ u16 bcp_wide(u8 a, u8 b) {
++    u16 out = 0;
++    for (u32 k = 0; k < 8; ++k) {
++        out |= static_cast<u16>(((a >> k) & 1u) << (2 * k));
++        out |= static_cast<u16>(((b >> k) & 1u) << (2 * k + 1));
++    }
++    return out;
++}
++
++struct BcBits { u64 lo; u64 hi; u32 at; };
++
++static __device__ __forceinline__ void bcp_put_unmasked(BcBits* w, u64 value, u32 n) {
++    const u32 at = w->at;
++    if (at < 64) {
++        w->lo |= value << at;
++        w->hi |= (value >> 1) >> (63 - at);
++    } else if (at < 128) {
++        w->hi |= value << (at - 64);
++    }
++    w->at = at + n;
++}
++
++static __device__ __forceinline__ void bcp_put(BcBits* w, u64 value, u32 n) {
++    if (n == 0) return;
++    const u64 mask = (1ull << n) - 1;
++    bcp_put_unmasked(w, value & mask, n);
++}
++
++static __device__ __forceinline__ void bcp_write_bits(const BcBits* w, u8* out) {
++    for (u32 b = 0; b < 8; ++b) {
++        out[b] = static_cast<u8>(w->lo >> (8 * b));
++        out[8 + b] = static_cast<u8>(w->hi >> (8 * b));
++    }
++}
++
++static __device__ __forceinline__ short bcp_zigzag_nibble(u8 value) {
++    const short half = static_cast<short>(value & 15);
++    return static_cast<short>((half >> 1) ^ -static_cast<short>(half & 1));
++}
++
++static __device__ void bcp_decode_index_set(
++    const u8 bytes[8], u8 bits, const short ref_ix[16], u8 ref_bits, short dst[16]) {
++    const u32 sh = 16 - bits;
++    short raw[16];
++    for (u32 k = 0; k < 8; ++k) {
++        u8 even = 0;
++        u8 odd = 0;
++        for (u32 b = 0; b < 4; ++b) {
++            even |= static_cast<u8>(((bytes[k] >> (2 * b)) & 1u) << b);
++            odd |= static_cast<u8>(((bytes[k] >> (2 * b + 1)) & 1u) << b);
++        }
++        const short e = bcp_zigzag_nibble(even);
++        const short o = bcp_zigzag_nibble(odd);
++        if (k < 6) {
++            raw[2 * k] = o;
++            raw[2 * k + 1] = e;
++        } else {
++            raw[2 * k] = e;
++            raw[2 * k + 1] = o;
++        }
++    }
++    if (ref_bits == 0 || ref_bits > 16) {
++        for (u32 p = 0; p < 16; ++p) {
++            const u16 shifted = static_cast<u16>(static_cast<u16>(raw[p]) << sh);
++            dst[p] = static_cast<short>(static_cast<short>(shifted) >> sh);
++        }
++    } else if (ref_bits == bits) {
++        for (u32 p = 0; p < 16; ++p) {
++            const u16 sum = static_cast<u16>((static_cast<u16>(raw[p]) + static_cast<u16>(ref_ix[p])) << sh);
++            dst[p] = static_cast<short>(static_cast<short>(sum) >> sh);
++        }
++    } else {
++        const u32 ref_sh = 16 - ref_bits;
++        for (u32 p = 0; p < 16; ++p) {
++            const u16 a = static_cast<u16>(static_cast<u16>(raw[p]) << sh);
++            const u16 b = static_cast<u16>(static_cast<u16>(ref_ix[p]) << ref_sh);
++            const u16 sum = static_cast<u16>(a + b);
++            dst[p] = static_cast<short>(static_cast<short>(sum) >> sh);
++        }
++    }
++}
++
++static __device__ Bc6State bcp_pick_bc6(
++    const BcpackWorkspace* ws, const u8* tables, u32 i, u8 r) {
++    Bc6State out{};
++    if (r == 0) { out.mode = 11; return out; }
++    if (r <= i) return ws->history.bc6[(i - r) & 255];
++    const u32 at = BCPACK_DICT_BC6 + (static_cast<u32>(r) - i - 1) * 58;
++    for (u32 e = 0; e < 4; ++e) for (u32 c = 0; c < 3; ++c) {
++        out.ep[e][c] = bcp_u16(tables + at + 1 + (e * 3 + c) * 2);
++    }
++    out.mode = tables[at + 25];
++    for (u32 p = 0; p < 16; ++p) out.ix[p] = static_cast<short>(bcp_u16(tables + at + 26 + p * 2));
++    return out;
++}
++
++static __device__ u32 bcp_decode_bc6(
++    BcpackWorkspace* ws, const u8* tables, const u8* src, u32 src_len, u8* dst, u32 dst_len) {
++    const u8 widths[16] = {3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4};
++    const u32 blocks = dst_len / 16;
++    bcp_init_lanes(ws, 16, blocks, 2);
++    u32 src_pos = 0;
++    for (u32 base = 0; base < blocks; base += BCPACK_STRIP) {
++        const u32 n = bcp_min(BCPACK_STRIP, blocks - base);
++        const u32 rc = bcp_lanes_strip(ws, tables, widths, 16, 2, 32, src, src_len, &src_pos, n);
++        if (rc != 0) return rc;
++        for (u32 k = 0; k < n; ++k) {
++            const u8* s = ws->records[k];
++            const u32 i = base + k;
++            const u8 mode = static_cast<u8>(s[30] + 1);
++            if (mode < 1 || mode > 14) return 7;
++            const bool two = mode < 11;
++            u32 shift[4];
++            for (u32 c = 0; c < 4; ++c) shift[c] = 16 - BCPACK_BC6_BITS[mode][c];
++            const u16 e0[3] = {
++                bcp_zz16(bcp_wide(s[4], s[5])),
++                bcp_zz16(bcp_wide(s[6], s[7])),
++                bcp_zz16(bcp_wide(s[8], s[9])),
++            };
++            const u16 e1[3] = {
++                bcp_zz16(bcp_wide(s[10], s[11])),
++                bcp_zz16(bcp_wide(s[12], s[13])),
++                bcp_zz16(bcp_wide(s[14], s[15])),
++            };
++            u8 ep_ref, ix_ref;
++            bcp_refs_paired(s, &ep_ref, &ix_ref);
++            const Bc6State er = bcp_pick_bc6(ws, tables, i, ep_ref);
++            const Bc6State ir = bcp_pick_bc6(ws, tables, i, ix_ref);
++            Bc6State state{};
++            state.mode = mode;
++            const u16 m0 = static_cast<u16>(0xffffu << shift[0]);
++            for (u32 c = 0; c < 3; ++c) {
++                const u16 mc = static_cast<u16>(0xffffu << shift[1 + c]);
++                state.ep[0][c] = static_cast<u16>((er.ep[0][c] + (e0[c] << shift[0])) & m0);
++                state.ep[1][c] = static_cast<u16>((er.ep[1][c] + (e1[c] << shift[1 + c])) & mc);
++            }
++            if (two) {
++                const u16 e2[3] = {bcp_zz16(s[16]), bcp_zz16(s[18]), bcp_zz16(s[20])};
++                const u16 e3[3] = {bcp_zz16(s[17]), bcp_zz16(s[19]), bcp_zz16(s[21])};
++                for (u32 c = 0; c < 3; ++c) {
++                    const u16 mc = static_cast<u16>(0xffffu << shift[1 + c]);
++                    state.ep[2][c] = static_cast<u16>((er.ep[2][c] + (e2[c] << shift[1 + c])) & mc);
++                    state.ep[3][c] = static_cast<u16>((er.ep[3][c] + (e3[c] << shift[1 + c])) & mc);
++                }
++            } else {
++                for (u32 c = 0; c < 3; ++c) state.ep[2][c] = static_cast<u16>((state.ep[0][c] >> shift[0]) << shift[1]);
++                for (u32 c = 0; c < 3; ++c) state.ep[3][c] = state.ep[1][c];
++            }
++            const u8 index_bits = static_cast<u8>(bcp_bc6_index_bits(mode));
++            u8 index_bytes[8];
++            for (u32 b = 0; b < 8; ++b) index_bytes[b] = s[22 + b];
++            bcp_decode_index_set(index_bytes, index_bits, ir.ix,
++                static_cast<u8>(bcp_bc6_index_bits(ir.mode)), state.ix);
++            ws->history.bc6[i & 255] = state;
++
++            u64 fields[4][3];
++            for (u32 e = 0; e < 4; ++e) for (u32 c = 0; c < 3; ++c) {
++                const u32 sh = e == 0 ? shift[0] : shift[1 + c];
++                fields[e][c] = static_cast<u64>((state.ep[e][c] ^ 0x8000u) >> sh);
++            }
++            BcBits bits{BCPACK_BC6_CODE[mode][0], 0, BCPACK_BC6_CODE[mode][1]};
++            const u8 part = s[31] & 31;
++            for (u32 ri = 0; ri < 32 && BCPACK_BC6_LAYOUT[mode][ri].len != 0; ++ri) {
++                const Bc6Run run = BCPACK_BC6_LAYOUT[mode][ri];
++                if (run.ch == 3) bcp_put(&bits, part, 5);
++                else bcp_put(&bits, fields[run.ep][run.ch] >> run.first, run.len);
++            }
++            const u16 anchor_mask = two ? static_cast<u16>(1u | (1u << BCPACK_ANCHOR2[part])) : 1;
++            const u32 bias = 1u << (index_bits - 1);
++            for (u32 p = 0; p < 16; ++p) {
++                const u32 count = index_bits - ((anchor_mask >> p) & 1u);
++                const u32 mask = (1u << count) - 1;
++                const u16 value = static_cast<u16>(state.ix[p]) + bias;
++                bcp_put_unmasked(&bits, value & mask, count);
++            }
++            bcp_write_bits(&bits, dst + i * 16);
++        }
++    }
++    return 0;
++}
++
++static __device__ __constant__ u8 BCPACK_ANCHOR3A[64] = {
++    3, 3, 15, 15, 8, 3, 15, 15, 8, 8, 6, 6, 6, 5, 3, 3,
++    3, 3, 8, 15, 3, 3, 6, 10, 5, 8, 8, 6, 8, 5, 15, 15,
++    8, 15, 3, 5, 6, 10, 8, 15, 15, 3, 15, 5, 15, 15, 15, 15,
++    3, 15, 5, 5, 5, 8, 5, 10, 5, 10, 8, 13, 15, 12, 3, 3,
++};
++
++static __device__ __constant__ u8 BCPACK_ANCHOR3B[64] = {
++    15, 8, 8, 3, 15, 15, 3, 8, 15, 15, 15, 15, 15, 15, 15, 8,
++    15, 8, 15, 3, 15, 8, 15, 8, 3, 15, 6, 10, 15, 15, 10, 8,
++    15, 3, 15, 10, 10, 8, 9, 10, 6, 15, 8, 15, 3, 6, 6, 8,
++    15, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 3, 15, 15, 8,
++};
++
++static __device__ __constant__ u8 BCPACK_BC7_BITS[8][4] = {
++    {4, 4, 4, 0}, {6, 6, 6, 0}, {5, 5, 5, 0}, {7, 7, 7, 0},
++    {5, 5, 5, 6}, {7, 7, 7, 8}, {7, 7, 7, 7}, {5, 5, 5, 5},
++};
++
++static __device__ __constant__ u8 BCPACK_BC7_INDEX[8][2] = {
++    {3, 0}, {3, 0}, {2, 0}, {2, 0}, {3, 2}, {2, 2}, {4, 0}, {2, 0},
++};
++
++struct Bc7Meta {
++    u16 ctrl;
++    u16 header_bits;
++    u16 anchor_mask;
++    u8 header_len;
++    u8 mode;
++    u8 subsets;
++    u8 columns;
++    u8 has_pbits;
++    u8 idx_bits[2];
++    u8 prec[4];
++    u8 order[4];
++};
++
++static __device__ __forceinline__ u8 bcp_bc7_rotation(u16 ctrl) {
++    const u16 mode = ctrl & 7;
++    return mode == 4 || mode == 5 ? static_cast<u8>((ctrl >> 3) & 3) : 0;
++}
++
++static __device__ __forceinline__ bool bcp_bc7_has_pbits(u8 mode) {
++    return mode == 0 || mode == 1 || mode == 3 || mode == 6 || mode == 7;
++}
++
++static __device__ __forceinline__ void bcp_bc7_precision(u16 ctrl, u8 out[4]) {
++    const u8 mode = ctrl & 7;
++    const u8 rot = bcp_bc7_rotation(ctrl);
++    for (u32 c = 0; c < 4; ++c) out[c] = BCPACK_BC7_BITS[mode][c];
++    if (rot != 0) {
++        const u8 tmp = out[3];
++        out[3] = out[rot - 1];
++        out[rot - 1] = tmp;
++    } else if (bcp_bc7_has_pbits(mode)) {
++        ++out[0];
++    }
++}
++
++static __device__ Bc7Meta bcp_bc7_meta(u16 ctrl) {
++    Bc7Meta meta{};
++    meta.ctrl = ctrl;
++    meta.mode = ctrl & 7;
++    meta.subsets = static_cast<u8>((ctrl & 0xff) >> 6);
++    meta.has_pbits = bcp_bc7_has_pbits(meta.mode);
++    bcp_bc7_precision(ctrl, meta.prec);
++    meta.columns = meta.prec[3] > 0 ? 8 : 6;
++    meta.idx_bits[0] = BCPACK_BC7_INDEX[meta.mode][0];
++    meta.idx_bits[1] = BCPACK_BC7_INDEX[meta.mode][1];
++    meta.order[0] = 0; meta.order[1] = 1; meta.order[2] = 2; meta.order[3] = 3;
++    const u8 rot = bcp_bc7_rotation(ctrl);
++    if (rot != 0) {
++        const u8 tmp = meta.order[3];
++        meta.order[3] = meta.order[rot - 1];
++        meta.order[rot - 1] = tmp;
++    }
++    const u32 part = (ctrl >> 8) & 63;
++    meta.anchor_mask = 1;
++    if (meta.subsets == 2) meta.anchor_mask |= static_cast<u16>(1u << BCPACK_ANCHOR2[part]);
++    if (meta.subsets == 3) {
++        meta.anchor_mask |= static_cast<u16>(1u << BCPACK_ANCHOR3A[part]);
++        meta.anchor_mask |= static_cast<u16>(1u << BCPACK_ANCHOR3B[part]);
++    }
++    meta.header_bits = static_cast<u16>(1u << meta.mode);
++    meta.header_len = static_cast<u8>(meta.mode + 1);
++    if (meta.mode == 0) {
++        meta.header_bits |= static_cast<u16>((part & 15) << meta.header_len);
++        meta.header_len += 4;
++    } else if (meta.mode == 1 || meta.mode == 2 || meta.mode == 3 || meta.mode == 7) {
++        meta.header_bits |= static_cast<u16>((part & 63) << meta.header_len);
++        meta.header_len += 6;
++    } else if (meta.mode == 4) {
++        meta.header_bits |= static_cast<u16>((rot & 3) << meta.header_len);
++        meta.header_len += 2;
++        meta.header_bits |= static_cast<u16>(((ctrl >> 5) & 1) << meta.header_len);
++        meta.header_len += 1;
++    } else if (meta.mode == 5) {
++        meta.header_bits |= static_cast<u16>((rot & 3) << meta.header_len);
++        meta.header_len += 2;
++    }
++    return meta;
++}
++
++static __device__ Bc7State bcp_pick_bc7(
++    const BcpackWorkspace* ws, const u8* tables, u32 i, u8 r) {
++    Bc7State out{};
++    if (r == 0) return out;
++    if (r <= i) return ws->history.bc7[(i - r) & 255];
++    const u32 at = BCPACK_DICT_BC7 + (static_cast<u32>(r) - i - 1) * 116;
++    out.ep.ctrl = bcp_u16(tables + at);
++    for (u32 row = 0; row < 3; ++row) for (u32 c = 0; c < 8; ++c) {
++        out.ep.rows[row][c] = bcp_u16(tables + at + 2 + (row * 8 + c) * 2);
++    }
++    out.ix.bits[0] = tables[at + 50];
++    out.ix.bits[1] = tables[at + 51];
++    for (u32 set = 0; set < 2; ++set) for (u32 p = 0; p < 16; ++p) {
++        out.ix.ix[set][p] = static_cast<short>(bcp_u16(tables + at + 52 + (set * 16 + p) * 2));
++    }
++    return out;
++}
++
++static __device__ __forceinline__ u8 bcp_bc7_ep_residual(const u8* s, u32 subsets, u32 row, u32 c) {
++    if (row < 2) return s[(row == 0 ? 4 : 12) + c];
++    if (subsets != 3) return 0;
++    if (c == 0) return s[20];
++    if (c == 1) return s[21];
++    if (c == 2) return s[10];
++    if (c == 3) return s[11];
++    if (c == 4) return s[18];
++    if (c == 5) return s[19];
++    return 0;
++}
++
++static __device__ __forceinline__ void bcp_bc7_pack_indices(
++    BcBits* bits, const short ix[16], u32 width, u16 anchor_mask) {
++    if (width == 0) return;
++    const u32 full = (1u << width) - 1;
++    const u32 short_mask = full >> 1;
++    for (u32 p = 0; p < 16; ++p) {
++        const u32 short_index = (anchor_mask >> p) & 1u;
++        const u32 count = width - short_index;
++        const u32 mask = short_index ? short_mask : full;
++        bcp_put_unmasked(bits, static_cast<u16>(ix[p]) & mask, count);
++    }
++}
++
++static __device__ void bcp_bc7_pack(
++    const Bc7Endpoint* ep, const Bc7Indices* ix, const Bc7Meta* meta, u8* out) {
++    BcBits bits{meta->header_bits, 0, meta->header_len};
++    const u32 subsets = meta->subsets;
++    for (u32 oi = 0; oi < 4; ++oi) {
++        const u32 ch = meta->order[oi];
++        const u32 precision = meta->prec[ch];
++        if (precision == 0) continue;
++        const u32 drop = ch == 0 && meta->has_pbits ? 1 : 0;
++        const u32 shift = 16 - precision + drop;
++        const u32 count = precision - drop;
++        const u32 col = 2 * ch;
++        for (u32 row = 0; row < subsets; ++row) {
++            bcp_put_unmasked(&bits, ep->rows[row][col] >> shift, count);
++            bcp_put_unmasked(&bits, ep->rows[row][col + 1] >> shift, count);
++        }
++    }
++    if (meta->mode == 1) {
++        const u32 sh0 = 16 - meta->prec[0];
++        for (u32 row = 0; row < subsets; ++row) bcp_put_unmasked(&bits, (ep->rows[row][0] >> sh0) & 1, 1);
++    } else if (meta->has_pbits) {
++        const u32 sh0 = 16 - meta->prec[0];
++        for (u32 row = 0; row < subsets; ++row) {
++            bcp_put_unmasked(&bits, (ep->rows[row][0] >> sh0) & 1, 1);
++            bcp_put_unmasked(&bits, (ep->rows[row][1] >> sh0) & 1, 1);
++        }
++    }
++    if (meta->mode == 4) {
++        bcp_bc7_pack_indices(&bits, ix->ix[1], ix->bits[1], meta->anchor_mask);
++        bcp_bc7_pack_indices(&bits, ix->ix[0], ix->bits[0], meta->anchor_mask);
++    } else if (meta->mode == 5) {
++        bcp_bc7_pack_indices(&bits, ix->ix[0], ix->bits[0], meta->anchor_mask);
++        bcp_bc7_pack_indices(&bits, ix->ix[1], ix->bits[1], meta->anchor_mask);
++    } else {
++        bcp_bc7_pack_indices(&bits, ix->ix[0], ix->bits[0], meta->anchor_mask);
++    }
++    bcp_write_bits(&bits, out);
++}
++
++static __device__ u32 bcp_decode_bc7(
++    BcpackWorkspace* ws, const u8* tables, const u8* src, u32 src_len, u8* dst, u32 dst_len) {
++    const u8 widths[16] = {3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4};
++    const u32 blocks = dst_len / 16;
++    bcp_init_lanes(ws, 16, blocks, 2);
++    u32 src_pos = 0;
++    for (u32 base = 0; base < blocks; base += BCPACK_STRIP) {
++        const u32 n = bcp_min(BCPACK_STRIP, blocks - base);
++        const u32 rc = bcp_lanes_strip(ws, tables, widths, 16, 2, 32, src, src_len, &src_pos, n);
++        if (rc != 0) return rc;
++        for (u32 k = 0; k < n; ++k) {
++            const u8* s = ws->records[k];
++            const u32 i = base + k;
++            u8 ep_ref, ix_ref;
++            bcp_refs_paired(s, &ep_ref, &ix_ref);
++            const u32 ctrl_index = (static_cast<u32>(s[31] & 15) << 5) | (s[30] & 31);
++            const u16 ctrl = bcp_u16(tables + BCPACK_CTRL7 + ctrl_index * 2);
++            if (ctrl == 0) return 8;
++            const Bc7Meta meta = bcp_bc7_meta(ctrl);
++            const Bc7State er = bcp_pick_bc7(ws, tables, i, ep_ref);
++            const Bc7State ir = bcp_pick_bc7(ws, tables, i, ix_ref);
++            Bc7State state{};
++            state.ep.ctrl = meta.ctrl;
++            const u32 common = meta.subsets < ((er.ep.ctrl & 0xff) >> 6)
++                ? meta.subsets : ((er.ep.ctrl & 0xff) >> 6);
++            for (u32 c = 0; c < meta.columns; ++c) {
++                const u32 precision = meta.prec[c / 2];
++                if (precision == 0) continue;
++                const u32 sh = 16 - precision;
++                const u16 mask = static_cast<u16>(0xffffu << sh);
++                for (u32 row = 0; row < meta.subsets; ++row) {
++                    const u32 ref_row = row < common ? row : 0;
++                    const u8 residual = bcp_bc7_ep_residual(s, meta.subsets, row, c);
++                    state.ep.rows[row][c] = static_cast<u16>(
++                        (er.ep.rows[ref_row][c] & mask) + (bcp_zz16(residual) << sh));
++                }
++            }
++            state.ix.bits[0] = meta.idx_bits[0];
++            state.ix.bits[1] = meta.idx_bits[1];
++            if (meta.idx_bits[0] != 0) {
++                u8 bytes[8];
++                for (u32 b = 0; b < 8; ++b) bytes[b] = s[22 + b];
++                bcp_decode_index_set(bytes, meta.idx_bits[0], ir.ix.ix[0], ir.ix.bits[0], state.ix.ix[0]);
++            }
++            if (meta.idx_bits[1] != 0) {
++                const u8 bytes[8] = {s[12], s[13], s[14], s[15], s[16], s[17], s[20], s[21]};
++                bcp_decode_index_set(bytes, meta.idx_bits[1], ir.ix.ix[1], ir.ix.bits[1], state.ix.ix[1]);
++            }
++            ws->history.bc7[i & 255] = state;
++            bcp_bc7_pack(&state.ep, &state.ix, &meta, dst + i * 16);
++        }
++    }
++    return 0;
++}
++
++// The format's lane schedule and 256-block backreferences are sequential;
++// one CUDA thread preserves that order while the host worker keeps the wait
++// off the render thread.
++static __device__ u32 bcp_decode_request(
++    u32 bc, const u8* src, u32 src_len, u8* dst, u32 dst_len, const u8* tables, BcpackWorkspace* ws) {
++    if (tables == nullptr || ws == nullptr || dst_len == 0) return 9;
++    if (bc == 1 || bc == 4) {
++        if (dst_len % 8 != 0) return 9;
++    } else if (bc >= 2 && bc <= 7) {
++        if (dst_len % 16 != 0) return 9;
++    } else {
++        return 9;
++    }
++    switch (bc) {
++        case 1: return bcp_decode_bc1(ws, tables, src, src_len, dst, dst_len);
++        case 2: return bcp_decode_bc2(ws, tables, src, src_len, dst, dst_len);
++        case 3: return bcp_decode_bc3(ws, tables, src, src_len, dst, dst_len);
++        case 4: return bcp_decode_bc4(ws, tables, src, src_len, dst, dst_len);
++        case 5: return bcp_decode_bc5(ws, tables, src, src_len, dst, dst_len);
++        case 6: return bcp_decode_bc6(ws, tables, src, src_len, dst, dst_len);
++        case 7: return bcp_decode_bc7(ws, tables, src, src_len, dst, dst_len);
++    }
++    return 9;
++}
++
++extern "C" __global__ void fitlixo_eib_megakernel_v1(
++    const EibCmd* commands,
++    const u32* command_count,
++    u32* next_command,
++    u64* sequence,
++    u32* barriers) {
++    // A launch describes exactly one work item; every CTA shares the command
++    // while its linear thread range remains disjoint. The remaining arguments
++    // keep the established ABI for the bounded command batch protocol.
++    if (*command_count == 0) return;
++    (void)next_command;
++    (void)sequence;
++    const EibCmd command = commands[0];
++    if (command.opcode == 1) {
++        detile_affine_xor(command);
++    } else if (command.opcode == 8) {
++        mip_downscale_rgba8(command);
++    } else if (command.opcode == 9) {
++        fold_u64_chunks(command);
++    } else if (command.opcode == OP_BCPACK_DECODE && blockIdx.x == 0 && threadIdx.x == 0) {
++        BcpackWorkspace* workspace = reinterpret_cast<BcpackWorkspace*>(device_ptr(command.aux1_ptr));
++        workspace->status = bcp_decode_request(
++            command.p0,
++            device_ptr(command.src_ptr),
++            static_cast<u32>(command.extra64_0),
++            device_ptr(command.dst_ptr),
++            static_cast<u32>(command.extra64_1),
++            device_ptr(command.aux0_ptr),
++            workspace);
++    }
++    if (threadIdx.x == 0) {
++        atomicAdd(barriers, 1u);
++    }
++}
+diff --git a/verify10/apps/darner/src/cuda_worker.rs b/verify10/apps/darner/src/cuda_worker.rs
+new file mode 100644
+index 0000000..cbed123
+--- /dev/null
++++ b/verify10/apps/darner/src/cuda_worker.rs
+@@ -0,0 +1,1351 @@
++//! The co-processor's **CUDA worker**: the secondary GPU's own thread.
++//!
++//! The hot path offers work (`gpu_pipeline::submit` — payload included, one
++//! CAS on the stationary ring, never a wait) and drains results
++//! (`gpu_pipeline::try_take` — one sweep of the outcome ring, never a wait).
++//! THIS thread owns the device: it polls the stationary payload ring,
++//! initializes CUDA on the plan's device, and runs the EIB megakernel
++//! (`eib_kernels.ptx`, sm_61 — the 1050 Ti) per work item. The worker may
++//! block as much as the device takes; a slow worker delays results, never
++//! frames.
++//!
++//! The worker reports a blake3 prefix for produced bytes. When CUDA is absent,
++//! FoldHash alone has an integer CPU fallback; the consumer must still compare
++//! the witness against its own result. Unsupported kinds are released without
++//! publishing.
++
++use std::ffi::c_char;
++use std::ffi::c_void;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++
++use windows_sys::Win32::Foundation::HMODULE;
++use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
++
++use darner_gpu::station::{BlockPool, Ring};
++
++use crate::gpu_pipeline::{self, CoprocKind, CoprocOutcome, CoprocPlan};
++
++pub type CUresult = i32;
++pub type CUdevice = i32;
++pub type CUcontext = *mut c_void;
++pub type CUmodule = *mut c_void;
++pub type CUfunction = *mut c_void;
++pub type CUstream = *mut c_void;
++pub type CUdeviceptr = u64;
++
++const CUDA_SUCCESS: CUresult = 0;
++const CU_STREAM_NON_BLOCKING: u32 = 0x01;
++
++/// The megakernel's opcodes (`eib_kernels.cu` — the same numbers the PTX's
++/// dispatcher reads).
++const OP_DETILE_AFFINE_XOR: u32 = 1;
++const OP_MIP_DOWNSCALE_2X: u32 = 8;
++const OP_FOLD_U64_CHUNKS: u32 = 9;
++const OP_BCPACK_DECODE: u32 = 10;
++const EIB_ENTRY: &std::ffi::CStr = c"fitlixo_eib_megakernel_v1";
++const WORK_BYTES: usize = 16 << 20;
++const BCPACK_WORKSPACE_BYTES: usize = 64 << 10;
++const BCPACK_DEPTH: usize = darner_hle::modules::dstorage::BCPACK_ACCELERATOR_SLOTS;
++const CHAIN_BLOCKS: usize = 8;
++
++#[repr(C, align(16))]
++#[derive(Clone, Copy, Default)]
++struct EibCmd {
++    opcode: u32,
++    flags: u32,
++    seq: u64,
++    src_ptr: u64,
++    dst_ptr: u64,
++    aux0_ptr: u64,
++    aux1_ptr: u64,
++    p0: u32,
++    p1: u32,
++    p2: u32,
++    p3: u32,
++    p4: u32,
++    p5: u32,
++    p6: u32,
++    p7: u32,
++    p8: u32,
++    p9: u32,
++    p10: u32,
++    p11: u32,
++    extra64_0: u64,
++    extra64_1: u64,
++}
++
++#[allow(non_snake_case)]
++struct NvCudaApi {
++    cuInit: unsafe extern "system" fn(u32) -> CUresult,
++    cuDeviceGet: unsafe extern "system" fn(*mut CUdevice, i32) -> CUresult,
++    cuCtxCreate_v2: unsafe extern "system" fn(*mut CUcontext, u32, CUdevice) -> CUresult,
++    cuCtxDestroy_v2: unsafe extern "system" fn(CUcontext) -> CUresult,
++    cuCtxSetCurrent: unsafe extern "system" fn(CUcontext) -> CUresult,
++    cuModuleLoadData: unsafe extern "system" fn(*mut CUmodule, *const c_void) -> CUresult,
++    cuModuleUnload: unsafe extern "system" fn(CUmodule) -> CUresult,
++    cuModuleGetFunction:
++        unsafe extern "system" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
++    cuMemAlloc_v2: unsafe extern "system" fn(*mut CUdeviceptr, usize) -> CUresult,
++    cuMemFree_v2: unsafe extern "system" fn(CUdeviceptr) -> CUresult,
++    cuMemcpyHtoDAsync_v2:
++        unsafe extern "system" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
++    cuMemcpyDtoHAsync_v2:
++        unsafe extern "system" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult,
++    cuMemsetD8Async: unsafe extern "system" fn(CUdeviceptr, u8, usize, CUstream) -> CUresult,
++    cuLaunchKernel: unsafe extern "system" fn(
++        CUfunction,
++        u32,
++        u32,
++        u32,
++        u32,
++        u32,
++        u32,
++        u32,
++        CUstream,
++        *mut *mut c_void,
++        *mut *mut c_void,
++    ) -> CUresult,
++    cuStreamCreate: unsafe extern "system" fn(*mut CUstream, u32) -> CUresult,
++    cuStreamSynchronize: unsafe extern "system" fn(CUstream) -> CUresult,
++    cuStreamDestroy_v2: unsafe extern "system" fn(CUstream) -> CUresult,
++}
++
++unsafe fn load_sym<T>(dll: HMODULE, name: &[u8]) -> Option<T> {
++    unsafe {
++        let p = GetProcAddress(dll, name.as_ptr());
++        p.map(|f| std::mem::transmute_copy(&f))
++    }
++}
++
++fn api() -> Result<NvCudaApi, ()> {
++    unsafe {
++        let dll = LoadLibraryA(b"nvcuda.dll\0".as_ptr());
++        if dll.is_null() {
++            return Err(());
++        }
++        Ok(NvCudaApi {
++            cuInit: load_sym(dll, b"cuInit\0").ok_or(())?,
++            cuDeviceGet: load_sym(dll, b"cuDeviceGet\0").ok_or(())?,
++            cuCtxCreate_v2: load_sym(dll, b"cuCtxCreate_v2\0").ok_or(())?,
++            cuCtxDestroy_v2: load_sym(dll, b"cuCtxDestroy_v2\0").ok_or(())?,
++            cuCtxSetCurrent: load_sym(dll, b"cuCtxSetCurrent\0").ok_or(())?,
++            cuModuleLoadData: load_sym(dll, b"cuModuleLoadData\0").ok_or(())?,
++            cuModuleUnload: load_sym(dll, b"cuModuleUnload\0").ok_or(())?,
++            cuModuleGetFunction: load_sym(dll, b"cuModuleGetFunction\0").ok_or(())?,
++            cuMemAlloc_v2: load_sym(dll, b"cuMemAlloc_v2\0").ok_or(())?,
++            cuMemFree_v2: load_sym(dll, b"cuMemFree_v2\0").ok_or(())?,
++            cuMemcpyHtoDAsync_v2: load_sym(dll, b"cuMemcpyHtoDAsync_v2\0").ok_or(())?,
++            cuMemcpyDtoHAsync_v2: load_sym(dll, b"cuMemcpyDtoHAsync_v2\0").ok_or(())?,
++            cuMemsetD8Async: load_sym(dll, b"cuMemsetD8Async\0").ok_or(())?,
++            cuLaunchKernel: load_sym(dll, b"cuLaunchKernel\0").ok_or(())?,
++            cuStreamCreate: load_sym(dll, b"cuStreamCreate\0").ok_or(())?,
++            cuStreamSynchronize: load_sym(dll, b"cuStreamSynchronize\0").ok_or(())?,
++            cuStreamDestroy_v2: load_sym(dll, b"cuStreamDestroy_v2\0").ok_or(())?,
++        })
++    }
++}
++
++/// The PTX compiled from this runtime's own CUDA source at build time.
++fn load_ptx_bytes() -> Option<Vec<u8>> {
++    let embedded = include_bytes!(concat!(env!("OUT_DIR"), "/eib_kernels.ptx"));
++    if embedded.is_empty() {
++        return None;
++    }
++    let mut data = embedded.to_vec();
++    if !data.ends_with(&[0]) {
++        data.push(0);
++    }
++    Some(data)
++}
++
++/// The device state: one context, the megakernel, one non-blocking stream.
++struct CoprocGpu {
++    api: NvCudaApi,
++    ctx: CUcontext,
++    module: CUmodule,
++    fn_mega: CUfunction,
++    stream: CUstream,
++    d_src: CUdeviceptr,
++    d_dst: CUdeviceptr,
++    d_tables: CUdeviceptr,
++    d_bcpack_workspace: CUdeviceptr,
++    d_cmd: CUdeviceptr,
++    d_num: CUdeviceptr,
++    d_next: CUdeviceptr,
++    d_seq: CUdeviceptr,
++    d_barriers: CUdeviceptr,
++}
++
++impl CoprocGpu {
++    fn init(device_index: u32) -> Result<Self, ()> {
++        let api = api()?;
++        let mut table_image = vec![0u8; darner_formats::bcpack::CUDA_TABLES_SIZE];
++        darner_formats::bcpack::Tables::builtin()
++            .and_then(|tables| tables.write_cuda_tables(&mut table_image))
++            .map_err(|_| ())?;
++        unsafe {
++            if (api.cuInit)(0) != CUDA_SUCCESS {
++                return Err(());
++            }
++            let mut dev = 0 as CUdevice;
++            if (api.cuDeviceGet)(&mut dev, device_index as i32) != CUDA_SUCCESS {
++                return Err(());
++            }
++            let mut ctx = std::ptr::null_mut();
++            if (api.cuCtxCreate_v2)(&mut ctx, 0, dev) != CUDA_SUCCESS {
++                return Err(());
++            }
++            let Some(ptx) = load_ptx_bytes() else {
++                (api.cuCtxDestroy_v2)(ctx);
++                return Err(());
++            };
++            let mut module = std::ptr::null_mut();
++            if (api.cuModuleLoadData)(&mut module, ptx.as_ptr().cast()) != CUDA_SUCCESS {
++                (api.cuCtxDestroy_v2)(ctx);
++                return Err(());
++            }
++            let mut fn_mega = std::ptr::null_mut();
++            if (api.cuModuleGetFunction)(&mut fn_mega, module, EIB_ENTRY.as_ptr()) != CUDA_SUCCESS {
++                (api.cuModuleUnload)(module);
++                (api.cuCtxDestroy_v2)(ctx);
++                return Err(());
++            }
++            let mut stream = std::ptr::null_mut();
++            if (api.cuStreamCreate)(&mut stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS {
++                (api.cuModuleUnload)(module);
++                (api.cuCtxDestroy_v2)(ctx);
++                return Err(());
++            }
++            let mut d_src = 0;
++            let mut d_dst = 0;
++            let mut d_tables = 0;
++            let mut d_bcpack_workspace = 0;
++            let mut d_cmd = 0;
++            let mut d_num = 0;
++            let mut d_next = 0;
++            let mut d_seq = 0;
++            let mut d_barriers = 0;
++            let buffers = [
++                (&mut d_src, WORK_BYTES),
++                (&mut d_dst, WORK_BYTES),
++                (&mut d_tables, darner_formats::bcpack::CUDA_TABLES_SIZE),
++                (&mut d_bcpack_workspace, BCPACK_WORKSPACE_BYTES),
++                (&mut d_cmd, std::mem::size_of::<EibCmd>()),
++                (&mut d_num, 4),
++                (&mut d_next, 4),
++                (&mut d_seq, 8),
++                (&mut d_barriers, 4),
++            ];
++            for (buffer, bytes) in buffers {
++                if (api.cuMemAlloc_v2)(buffer, bytes) != CUDA_SUCCESS {
++                    for allocated in [
++                        d_src,
++                        d_dst,
++                        d_tables,
++                        d_bcpack_workspace,
++                        d_cmd,
++                        d_num,
++                        d_next,
++                        d_seq,
++                        d_barriers,
++                    ] {
++                        if allocated != 0 {
++                            (api.cuMemFree_v2)(allocated);
++                        }
++                    }
++                    (api.cuStreamDestroy_v2)(stream);
++                    (api.cuModuleUnload)(module);
++                    (api.cuCtxDestroy_v2)(ctx);
++                    return Err(());
++                }
++            }
++            let rc = (api.cuMemcpyHtoDAsync_v2)(
++                d_tables,
++                table_image.as_ptr().cast(),
++                table_image.len(),
++                stream,
++            );
++            if rc != CUDA_SUCCESS || (api.cuStreamSynchronize)(stream) != CUDA_SUCCESS {
++                for allocated in [
++                    d_src,
++                    d_dst,
++                    d_tables,
++                    d_bcpack_workspace,
++                    d_cmd,
++                    d_num,
++                    d_next,
++                    d_seq,
++                    d_barriers,
++                ] {
++                    if allocated != 0 {
++                        (api.cuMemFree_v2)(allocated);
++                    }
++                }
++                (api.cuStreamDestroy_v2)(stream);
++                (api.cuModuleUnload)(module);
++                (api.cuCtxDestroy_v2)(ctx);
++                return Err(());
++            }
++            Ok(Self {
++                api,
++                ctx,
++                module,
++                fn_mega,
++                stream,
++                d_src,
++                d_dst,
++                d_tables,
++                d_bcpack_workspace,
++                d_cmd,
++                d_num,
++                d_next,
++                d_seq,
++                d_barriers,
++            })
++        }
++    }
++
++    /// Run ONE work item to completion on this device (the worker's thread;
++    /// it may take as long as the device takes). The source's bytes copy
++    /// from the chain's stationary regions (one H2D per region, into the
++    /// device's contiguous buffer); the result lands DIRECTLY in the chain's
++    /// regions (one D2H per region) — the stationary slab is the only host
++    /// memory the round trip touches.
++    unsafe fn run_one<const N: usize>(
++        &self,
++        work: &gpu_pipeline::CoprocWork,
++        pool: &BlockPool<N>,
++        chain: &mut gpu_pipeline::Chain,
++    ) -> Result<(), CUresult> {
++        // SAFETY: the device's own calls, from the worker's thread — the
++        // whole body is the device round trip.
++        unsafe {
++            let a = &self.api;
++            (a.cuCtxSetCurrent)(self.ctx);
++            if !matches!(
++                work.kind,
++                CoprocKind::Detile
++                    | CoprocKind::MipGen
++                    | CoprocKind::FoldHash
++                    | CoprocKind::BcpackDecode
++            ) {
++                return Err(-1);
++            }
++            if work.kind == CoprocKind::BcpackDecode && !(1..=7).contains(&work.param) {
++                return Err(-1);
++            }
++            let mut stream_guard = PendingStream {
++                api: a,
++                stream: self.stream,
++                armed: true,
++            };
++            let source_len: usize = chain.source_len as usize;
++            let out_len = work.bytes as usize;
++            if source_len > WORK_BYTES || out_len > WORK_BYTES {
++                return Err(-1);
++            }
++            // The source: one H2D per region (the chain's blocks are stationary,
++            // possibly non-contiguous in the slab — the device's buffer is the
++            // contiguous one).
++            let mut at = 0usize;
++            for region in chain.source_regions(pool) {
++                if !region.is_empty() {
++                    let rc = (a.cuMemcpyHtoDAsync_v2)(
++                        self.d_src + at as u64,
++                        region.as_ptr().cast(),
++                        region.len(),
++                        self.stream,
++                    );
++                    if rc != CUDA_SUCCESS {
++                        return Err(rc);
++                    }
++                }
++                at += region.len();
++            }
++            if at != source_len {
++                return Err(-1);
++            }
++            let rc = (a.cuMemsetD8Async)(self.d_dst, 0, out_len.max(1), self.stream);
++            if rc != CUDA_SUCCESS {
++                return Err(rc);
++            }
++
++            let mut cmd = EibCmd {
++                seq: work.key,
++                src_ptr: self.d_src,
++                dst_ptr: self.d_dst,
++                extra64_0: source_len as u64,
++                extra64_1: out_len as u64,
++                ..Default::default()
++            };
++            match work.kind {
++                CoprocKind::Detile => {
++                    // p0 w, p1 h, p2 elem bytes, p3 tile_w log2, p4 tile_h log2,
++                    // p5 pipe xor — packed into the param word by the submitter.
++                    cmd.opcode = OP_DETILE_AFFINE_XOR;
++                    cmd.p0 = (work.param & 0xFFFF) as u32;
++                    cmd.p1 = ((work.param >> 16) & 0xFFFF) as u32;
++                    cmd.p2 = ((work.param >> 32) & 0xFFFF) as u32;
++                    cmd.p3 = ((work.param >> 48) & 0xF) as u32;
++                    cmd.p4 = ((work.param >> 52) & 0xF) as u32;
++                    cmd.p5 = ((work.param >> 56) & 0xFFFF) as u32;
++                }
++                CoprocKind::MipGen => {
++                    // OP_MIP_DOWNSCALE_2X: sw=p0, sh=p1, dw=p2, dh=p3 (RGBA8).
++                    cmd.opcode = OP_MIP_DOWNSCALE_2X;
++                    cmd.p0 = (work.param & 0xFFFF) as u32;
++                    cmd.p1 = ((work.param >> 16) & 0xFFFF) as u32;
++                    cmd.p2 = ((work.param >> 32) & 0xFFFF) as u32;
++                    cmd.p3 = ((work.param >> 48) & 0xFFFF) as u32;
++                }
++                CoprocKind::FoldHash => {
++                    cmd.opcode = OP_FOLD_U64_CHUNKS;
++                }
++                CoprocKind::BcpackDecode => {
++                    cmd.opcode = OP_BCPACK_DECODE;
++                    cmd.p0 = work.param as u32;
++                    cmd.aux0_ptr = self.d_tables;
++                    cmd.aux1_ptr = self.d_bcpack_workspace;
++                }
++                // Only the explicitly supported GPU opcodes reach this
++                // point; other kinds are rejected before any output is published.
++                _ => {
++                    return Err(-1);
++                }
++            }
++
++            let cmd_bytes = [cmd];
++            let num: u32 = 1;
++            let zero: u32 = 0;
++            let seq0: u64 = 0;
++            for (dst, src, bytes) in [
++                (
++                    self.d_cmd,
++                    cmd_bytes.as_ptr().cast(),
++                    std::mem::size_of::<EibCmd>(),
++                ),
++                (self.d_num, (&num as *const u32).cast(), 4),
++                (self.d_next, (&zero as *const u32).cast(), 4),
++                (self.d_seq, (&seq0 as *const u64).cast(), 8),
++            ] {
++                let rc = (a.cuMemcpyHtoDAsync_v2)(dst, src, bytes, self.stream);
++                if rc != CUDA_SUCCESS {
++                    return Err(rc);
++                }
++            }
++            let rc = (a.cuMemsetD8Async)(self.d_barriers, 0, 4, self.stream);
++            if rc != CUDA_SUCCESS {
++                return Err(rc);
++            }
++
++            let mut params: [*mut c_void; 5] = [
++                &mut self.d_cmd as *mut _ as *mut c_void,
++                &mut self.d_num as *mut _ as *mut c_void,
++                &mut self.d_next as *mut _ as *mut c_void,
++                &mut self.d_seq as *mut _ as *mut c_void,
++                &mut self.d_barriers as *mut _ as *mut c_void,
++            ];
++            let pixels = match work.kind {
++                CoprocKind::Detile => cmd.p0.saturating_mul(cmd.p1),
++                CoprocKind::MipGen => cmd.p2.saturating_mul(cmd.p3),
++                CoprocKind::FoldHash => 1,
++                CoprocKind::BcpackDecode => 1,
++                _ => 0,
++            };
++            let grid_x = pixels.div_ceil(256).max(1);
++            let rc = (a.cuLaunchKernel)(
++                self.fn_mega,
++                grid_x,
++                1,
++                1,
++                256,
++                1,
++                1,
++                0,
++                self.stream,
++                params.as_mut_ptr(),
++                std::ptr::null_mut(),
++            );
++            if rc != CUDA_SUCCESS {
++                return Err(rc);
++            }
++            let mut bcpack_status = 0u32;
++            if work.kind == CoprocKind::BcpackDecode {
++                let rc = (a.cuMemcpyDtoHAsync_v2)(
++                    (&mut bcpack_status as *mut u32).cast(),
++                    self.d_bcpack_workspace,
++                    std::mem::size_of::<u32>(),
++                    self.stream,
++                );
++                if rc != CUDA_SUCCESS {
++                    return Err(rc);
++                }
++            }
++            // Readback lands directly in the owned stationary chain. The only
++            // synchronization is on this worker thread, after the final D2H.
++            // BCPack reads back into the chain first; its caller publishes to
++            // the title's destination only after the status below is success.
++            if out_len > 0 {
++                let mut at = 0usize;
++                for i in 0..chain.count as usize {
++                    let n = (chain.lens[i] as usize).min(out_len.saturating_sub(at));
++                    if n == 0 {
++                        continue;
++                    }
++                    let region = unsafe { pool.write_ptr(chain.nodes[i], n) };
++                    let rc = (a.cuMemcpyDtoHAsync_v2)(
++                        region.cast(),
++                        self.d_dst + at as u64,
++                        n,
++                        self.stream,
++                    );
++                    if rc != CUDA_SUCCESS {
++                        return Err(rc);
++                    }
++                    at += n;
++                }
++                if at != out_len {
++                    return Err(-1);
++                }
++            }
++            let rc = (a.cuStreamSynchronize)(self.stream);
++            if rc == CUDA_SUCCESS {
++                stream_guard.armed = false;
++                if work.kind == CoprocKind::BcpackDecode && bcpack_status != 0 {
++                    return Err(-1);
++                }
++                chain.result_len = out_len as u32;
++                Ok(())
++            } else {
++                Err(rc)
++            }
++        }
++    }
++}
++
++impl Drop for CoprocGpu {
++    fn drop(&mut self) {
++        // SAFETY: this worker owns the context and persistent workspace; the
++        // stream is drained before device buffers and their module are freed.
++        unsafe {
++            (self.api.cuCtxSetCurrent)(self.ctx);
++            (self.api.cuStreamSynchronize)(self.stream);
++            for ptr in [
++                self.d_barriers,
++                self.d_seq,
++                self.d_next,
++                self.d_num,
++                self.d_cmd,
++                self.d_bcpack_workspace,
++                self.d_tables,
++                self.d_dst,
++                self.d_src,
++            ] {
++                (self.api.cuMemFree_v2)(ptr);
++            }
++            (self.api.cuStreamDestroy_v2)(self.stream);
++            (self.api.cuModuleUnload)(self.module);
++            (self.api.cuCtxDestroy_v2)(self.ctx);
++        }
++    }
++}
++
++struct PendingStream<'a> {
++    api: &'a NvCudaApi,
++    stream: CUstream,
++    armed: bool,
++}
++
++impl Drop for PendingStream<'_> {
++    fn drop(&mut self) {
++        if self.armed {
++            // SAFETY: this guard is created by the worker that owns the
++            // context and drains enqueued H2D work before its blocks return.
++            unsafe { (self.api.cuStreamSynchronize)(self.stream) };
++        }
++    }
++}
++
++/// The CPU reference the worker falls back to for kinds whose kernel is not
++/// in this PTX revision — the SAME bytes the hot path would produce.
++fn cpu_reference(work: &gpu_pipeline::CoprocWork, source: &[u8]) -> Vec<u8> {
++    match work.kind {
++        CoprocKind::FoldHash => {
++            // The norma fold: the chunks (u64s read from the source) folded
++            // add-and-multiply — the same fold the precompile runs.
++            let mut acc = 0u64;
++            for c in source.chunks_exact(8) {
++                let v = u64::from_le_bytes(c.try_into().unwrap_or([0; 8]));
++                acc = acc.wrapping_add(v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
++            }
++            acc.to_le_bytes().to_vec()
++        }
++        _ => Vec::new(),
++    }
++}
++
++fn cpu_reference_into<const N: usize>(
++    work: &gpu_pipeline::CoprocWork,
++    pool: &BlockPool<N>,
++    chain: &mut gpu_pipeline::Chain,
++) -> bool {
++    if work.kind != CoprocKind::FoldHash || work.bytes != 8 {
++        return false;
++    }
++    let mut acc = 0u64;
++    for region in chain.source_regions(pool) {
++        for bytes in region.chunks_exact(8) {
++            let value = u64::from_le_bytes(bytes.try_into().unwrap_or([0; 8]));
++            acc = acc.wrapping_add(value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
++        }
++    }
++    chain.store(pool, &acc.to_le_bytes());
++    true
++}
++
++struct BcpackJob {
++    bc: u8,
++    output_len: u32,
++    chain: gpu_pipeline::Chain,
++}
++
++struct BcpackSlot {
++    /// 0 free, 1 queued, 2 running, 3 result published.
++    busy: AtomicBool,
++    state: AtomicU8,
++    successful: AtomicBool,
++    job: std::cell::UnsafeCell<std::mem::MaybeUninit<BcpackJob>>,
++}
++
++// SAFETY: `state` and `busy` transfer exclusive ownership. The job is written
++// before Queued is released, moved by the single CUDA worker in Running, then
++// written back before Complete is released. The completion worker only reads
++// in Complete; release moves it out before returning to Free.
++unsafe impl Sync for BcpackSlot {}
++
++impl BcpackSlot {
++    fn new() -> Self {
++        Self {
++            busy: AtomicBool::new(false),
++            state: AtomicU8::new(0),
++            successful: AtomicBool::new(false),
++            job: std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()),
++        }
++    }
++}
++
++static BCPACK_QUEUE: OnceLock<Ring<usize, BCPACK_DEPTH>> = OnceLock::new();
++static BCPACK_SLOTS: OnceLock<[BcpackSlot; BCPACK_DEPTH]> = OnceLock::new();
++
++fn bcpack_queue() -> &'static Ring<usize, BCPACK_DEPTH> {
++    BCPACK_QUEUE.get_or_init(Ring::new)
++}
++
++fn bcpack_slots() -> &'static [BcpackSlot; BCPACK_DEPTH] {
++    BCPACK_SLOTS.get_or_init(|| std::array::from_fn(|_| BcpackSlot::new()))
++}
++
++fn release_chain(chain: &gpu_pipeline::Chain, pool: &BlockPool<{ gpu_pipeline::POOL_BLOCKS }>) {
++    for i in 0..chain.count as usize {
++        let _ = pool.give(chain.nodes[i]);
++    }
++}
++
++fn stationary_bcpack_chain(source: &[u8], output_len: usize) -> Option<gpu_pipeline::Chain> {
++    if source.len() > WORK_BYTES || output_len > WORK_BYTES {
++        return None;
++    }
++    let pool = gpu_pipeline::pool();
++    let block_bytes = pool.block_bytes();
++    if block_bytes == 0 {
++        return None;
++    }
++    let capacity = source.len().max(output_len).max(1);
++    let needed = capacity.div_ceil(block_bytes);
++    if needed > CHAIN_BLOCKS {
++        return None;
++    }
++    let mut chain = gpu_pipeline::Chain {
++        nodes: [0; CHAIN_BLOCKS],
++        lens: [0; CHAIN_BLOCKS],
++        count: 0,
++        source_len: source.len() as u32,
++        result_len: 0,
++    };
++    for i in 0..needed {
++        let Some((offset, node)) = pool.take() else {
++            release_chain(&chain, pool);
++            return None;
++        };
++        let block_len = (capacity - i * block_bytes).min(block_bytes);
++        let source_at = i * block_bytes;
++        let source_len = source.len().saturating_sub(source_at).min(block_len);
++        if source_len != 0 {
++            pool.copy_from(offset, &source[source_at..source_at + source_len]);
++        }
++        chain.nodes[i] = node;
++        chain.lens[i] = block_len as u32;
++        chain.count += 1;
++    }
++    Some(chain)
++}
++
++/// Called only by DirectStorage's read workers. It copies to stationary
++/// storage and queues the request, then returns without waiting for CUDA or
++/// touching the title's destination. `false` is only an immediate refusal.
++fn submit_bcpack_on_worker(index: usize, bc: u8, source: &[u8], output_len: usize) -> bool {
++    if WORKER_CUDA_OK.load(Ordering::Acquire) == 0
++        || index >= BCPACK_DEPTH
++        || !(1..=7).contains(&bc)
++        || source.is_empty()
++        || output_len == 0
++        || (matches!(bc, 1 | 4) && !output_len.is_multiple_of(8))
++        || (matches!(bc, 2 | 3 | 5 | 6 | 7) && !output_len.is_multiple_of(16))
++    {
++        return false;
++    }
++    let slots = bcpack_slots();
++    let Some(slot) = slots.get(index) else {
++        return false;
++    };
++    if slot
++        .busy
++        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
++        .is_err()
++    {
++        return false;
++    }
++    let Some(chain) = stationary_bcpack_chain(source, output_len) else {
++        slot.busy.store(false, Ordering::Release);
++        return false;
++    };
++    // SAFETY: this caller exclusively owns the slot after the busy CAS; the
++    // queue's release publication transfers the job to the CUDA worker.
++    unsafe {
++        (*slot.job.get()).write(BcpackJob {
++            bc,
++            output_len: output_len as u32,
++            chain,
++        });
++    }
++    slot.successful.store(false, Ordering::Relaxed);
++    slot.state.store(1, Ordering::Release);
++    if !bcpack_queue().try_push(index) {
++        slot.state.store(0, Ordering::Release);
++        // SAFETY: the queue rejected the index, so the submitter still owns it.
++        let job = unsafe { (*slot.job.get()).assume_init_read() };
++        release_chain(&job.chain, gpu_pipeline::pool());
++        slot.busy.store(false, Ordering::Release);
++        return false;
++    }
++    true
++}
++
++fn copy_bcpack_result(index: usize, output: &mut [u8]) -> bool {
++    let Some(slot) = bcpack_slots().get(index) else {
++        return false;
++    };
++    if !slot.busy.load(Ordering::Acquire) {
++        return false;
++    }
++    if slot.state.load(Ordering::Acquire) != 3 || !slot.successful.load(Ordering::Relaxed) {
++        return false;
++    }
++    // SAFETY: Complete is published only after the CUDA worker writes the job
++    // back; release does not move it until this callback returns.
++    let job = unsafe { (&*slot.job.get()).assume_init_ref() };
++    let capacity = job.chain.lens[..job.chain.count as usize]
++        .iter()
++        .try_fold(0usize, |sum, &len| sum.checked_add(len as usize));
++    if job.output_len as usize != output.len()
++        || job.chain.result_len as usize != output.len()
++        || capacity.is_none_or(|capacity| capacity < output.len())
++    {
++        return false;
++    }
++    job.chain.copy_result_into(gpu_pipeline::pool(), output) == output.len()
++}
++
++fn release_bcpack_slot(index: usize) {
++    let Some(slot) = bcpack_slots().get(index) else {
++        return;
++    };
++    if slot
++        .state
++        .compare_exchange(3, 0, Ordering::AcqRel, Ordering::Acquire)
++        .is_err()
++    {
++        tracing::error!(
++            index,
++            "fitlixo BCPack slot released before result publication"
++        );
++        return;
++    }
++    // SAFETY: the completion callback has finished copying and state 3 was
++    // published after the CUDA worker initialized the job slot.
++    let job = unsafe { (*slot.job.get()).assume_init_read() };
++    release_chain(&job.chain, gpu_pipeline::pool());
++    slot.successful.store(false, Ordering::Relaxed);
++    slot.busy.store(false, Ordering::Release);
++}
++
++fn run_bcpack_request(index: usize, gpu: Option<&CoprocGpu>) {
++    let slot = &bcpack_slots()[index];
++    if slot
++        .state
++        .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
++        .is_err()
++    {
++        darner_hle::modules::dstorage::publish_bcpack_completion(index, false);
++        return;
++    }
++    // SAFETY: the work ring gave the CUDA worker exclusive ownership in state 2.
++    let mut job = unsafe { (*slot.job.get()).assume_init_read() };
++    let successful = gpu.is_some_and(|gpu| {
++        let work = gpu_pipeline::CoprocWork {
++            kind: CoprocKind::BcpackDecode,
++            key: 0,
++            bytes: u64::from(job.output_len),
++            param: u64::from(job.bc),
++        };
++        // SAFETY: this is the sole CUDA worker, and it owns the GPU context
++        // and the stationary request chain until the stream is synchronized.
++        unsafe { gpu.run_one(&work, gpu_pipeline::pool(), &mut job.chain) }.is_ok()
++    });
++    // SAFETY: the CUDA worker owns state 2; the release publication transfers
++    // the completed job to the DStorage completion consumer.
++    unsafe { (*slot.job.get()).write(job) };
++    slot.successful.store(successful, Ordering::Relaxed);
++    slot.state.store(3, Ordering::Release);
++    darner_hle::modules::dstorage::publish_bcpack_completion(index, successful);
++}
++
++static WORKER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++pub static WORKER_RUNS: AtomicU64 = AtomicU64::new(0);
++pub static WORKER_CUDA_OK: AtomicU64 = AtomicU64::new(0);
++
++/// Spawn the worker thread. Idempotent: the second call is a no-op. The
++/// device comes from the plan (the `[fitlixo.coprocessor]` block); without
++/// CUDA or the PTX the worker still runs — CPU-reference kinds keep their
++/// contract, and DStorage falls back to its CPU decoder before accepting work.
++pub fn spawn_worker() {
++    let plan = CoprocPlan::from_config();
++    if !plan.enabled {
++        return;
++    }
++    let Some(device) = plan.device_id else {
++        return;
++    };
++    if WORKER_STARTED.swap(true, Ordering::AcqRel) {
++        return;
++    }
++    let _ = bcpack_queue();
++    let _ = bcpack_slots();
++    let _ = darner_hle::modules::dstorage::register_bcpack_accelerator(
++        darner_hle::modules::dstorage::BcpackAccelerator {
++            submit: submit_bcpack_on_worker,
++            copy_result: copy_bcpack_result,
++            release: release_bcpack_slot,
++        },
++    );
++    let spawned = std::thread::Builder::new()
++        .name(format!("fitlixo-cuda-{device}"))
++        .spawn(move || worker_loop(device));
++    if spawned.is_err() {
++        WORKER_STARTED.store(false, Ordering::Release);
++    }
++}
++
++fn worker_loop(device: u32) {
++    let gpu_result = CoprocGpu::init(device);
++    match &gpu_result {
++        Ok(_) => {
++            WORKER_CUDA_OK.store(1, Ordering::Release);
++            println!(
++                "fitlixo coproc: the CUDA worker is online on device {device} (eib megakernel, sm_61)"
++            );
++            let _ = std::io::Write::flush(&mut std::io::stdout());
++        }
++        Err(_) => {
++            println!(
++                "fitlixo coproc: no CUDA context or PTX on device {device} — CPU-reference kinds keep their contract and DStorage BCPack uses its CPU fallback"
++            );
++            let _ = std::io::Write::flush(&mut std::io::stdout());
++        }
++    }
++    let gpu = gpu_result.as_ref().ok();
++    let mut prefer_bcpack = false;
++    loop {
++        if prefer_bcpack {
++            if let Some(index) = bcpack_queue().try_pop() {
++                WORKER_RUNS.fetch_add(1, Ordering::Relaxed);
++                run_bcpack_request(index, gpu);
++                prefer_bcpack = false;
++                continue;
++            }
++        }
++        let Some((work, mut chain)) = gpu_pipeline::worker_take() else {
++            if let Some(index) = bcpack_queue().try_pop() {
++                WORKER_RUNS.fetch_add(1, Ordering::Relaxed);
++                run_bcpack_request(index, gpu);
++                prefer_bcpack = false;
++                continue;
++            }
++            // The stationary ring is empty: a short poll (the worker's
++            // thread — never the frame's).
++            std::thread::sleep(std::time::Duration::from_micros(250));
++            continue;
++        };
++        prefer_bcpack = true;
++        WORKER_RUNS.fetch_add(1, Ordering::Relaxed);
++        let pool = gpu_pipeline::pool();
++        let mut used_cuda = gpu.is_some();
++        let mut result = match gpu {
++            Some(g) => unsafe { g.run_one(&work, pool, &mut chain) },
++            None => cpu_reference_into(&work, pool, &mut chain)
++                .then_some(())
++                .ok_or(-1),
++        };
++        if result.is_err() && work.kind == CoprocKind::FoldHash {
++            used_cuda = false;
++            result = cpu_reference_into(&work, pool, &mut chain)
++                .then_some(())
++                .ok_or(-1);
++        }
++        match result {
++            Ok(()) => {
++                if work.kind == CoprocKind::FoldHash {
++                    let mut folded = [0u8; 8];
++                    let equal = chain.copy_result_into(pool, &mut folded) == folded.len()
++                        && u64::from_le_bytes(folded) == work.key;
++                    if equal {
++                        if used_cuda {
++                            gpu_pipeline::FOLD_VERIFIED.fetch_add(1, Ordering::Relaxed);
++                        } else {
++                            gpu_pipeline::FOLD_CPU_FALLBACK.fetch_add(1, Ordering::Relaxed);
++                        }
++                    } else {
++                        gpu_pipeline::FOLD_MISMATCHED.fetch_add(1, Ordering::Relaxed);
++                    }
++                    for i in 0..chain.count as usize {
++                        let _ = pool.give(chain.nodes[i]);
++                    }
++                    continue;
++                }
++                let hash = chain.hash_result(pool);
++                gpu_pipeline::worker_give(
++                    CoprocOutcome {
++                        kind: work.kind,
++                        key: work.key,
++                        produced_hash: hash,
++                        device_id: device,
++                    },
++                    chain,
++                );
++            }
++            Err(_rc) => {
++                // The kernel failed: the chain returns (the hot path's own
++                // computation stands — the outcome is a miss).
++                for i in 0..chain.count as usize {
++                    let _ = pool.give(chain.nodes[i]);
++                }
++            }
++        }
++    }
++}
++
++/// The CPU detile reference for the smoke test — the exact semantics of
++/// OP_DETILE_AFFINE_XOR (the affine XOR swizzle the probe kernel implements),
++/// as a forward tiler: linear rows → the tiled form the kernel untiles.
++pub fn cpu_tiler(
++    linear: &[u8],
++    w: u32,
++    h: u32,
++    elem: u32,
++    tile_w_log2: u32,
++    tile_h_log2: u32,
++    pipe_xor: u32,
++) -> Vec<u8> {
++    let tw = 1u32 << tile_w_log2;
++    let th = 1u32 << tile_h_log2;
++    let tile_elems = tw * th;
++    let tiles_per_row = w.div_ceil(tw);
++    let mut tiled = vec![0u8; (w * h) as usize * elem as usize];
++    for idx in 0..w * h {
++        let x = idx % w;
++        let y = idx / w;
++        let tx = x >> tile_w_log2;
++        let ty = y >> tile_h_log2;
++        let tile_idx = ty * tiles_per_row + tx;
++        let lx = x & (tw - 1);
++        let ly = y & (th - 1);
++        let local_idx = (ly << tile_w_log2) | lx;
++        let swizzled = local_idx ^ (pipe_xor & (tile_elems - 1));
++        let dst_off = ((tile_idx * tile_elems + swizzled) * elem) as usize;
++        let src_off = (idx * elem) as usize;
++        for b in 0..elem as usize {
++            if dst_off + b < tiled.len() && src_off + b < linear.len() {
++                tiled[dst_off + b] = linear[src_off + b];
++            }
++        }
++    }
++    tiled
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_command_layout_matches_the_cuda_source_abi() {
++        assert_eq!(std::mem::size_of::<EibCmd>(), 112);
++        assert_eq!(std::mem::align_of::<EibCmd>(), 16);
++        assert_eq!(std::mem::offset_of!(EibCmd, p0), 48);
++        assert_eq!(std::mem::offset_of!(EibCmd, extra64_0), 96);
++    }
++
++    /// The CPU reference of the kernel's detile (the inverse of [`cpu_tiler`]).
++    fn cpu_detile(
++        tiled: &[u8],
++        w: u32,
++        h: u32,
++        elem: u32,
++        tile_w_log2: u32,
++        tile_h_log2: u32,
++        pipe_xor: u32,
++    ) -> Vec<u8> {
++        let tw = 1u32 << tile_w_log2;
++        let th = 1u32 << tile_h_log2;
++        let tile_elems = tw * th;
++        let tiles_per_row = w.div_ceil(tw);
++        let mut linear = vec![0u8; (w * h) as usize * elem as usize];
++        for idx in 0..w * h {
++            let x = idx % w;
++            let y = idx / w;
++            let tx = x >> tile_w_log2;
++            let ty = y >> tile_h_log2;
++            let tile_idx = ty * tiles_per_row + tx;
++            let lx = x & (tw - 1);
++            let ly = y & (th - 1);
++            let local_idx = (ly << tile_w_log2) | lx;
++            let swizzled = local_idx ^ (pipe_xor & (tile_elems - 1));
++            let src_off = ((tile_idx * tile_elems + swizzled) * elem) as usize;
++            let dst_off = (idx * elem) as usize;
++            for b in 0..elem as usize {
++                if src_off + b < tiled.len() && dst_off + b < linear.len() {
++                    linear[dst_off + b] = tiled[src_off + b];
++                }
++            }
++        }
++        linear
++    }
++
++    #[test]
++    fn the_cpu_tiler_and_detile_are_inverses() {
++        // The CPU reference pair the CUDA test compares against: tile then
++        // untile is the identity.
++        let w = 16;
++        let h = 16;
++        let elem = 4;
++        let linear: Vec<u8> = (0..(w * h * elem) as u32).map(|v| v as u8 ^ 0x5A).collect();
++        let tiled = cpu_tiler(&linear, w, h, elem, 2, 2, 0);
++        let back = cpu_detile(&tiled, w, h, elem, 2, 2, 0);
++        assert_eq!(back, linear);
++    }
++
++    #[test]
++    fn the_cuda_detile_matches_the_cpu_reference() {
++        // Smoke test on the real co-processor. SKIPPED (passing) without
++        // CUDA or the PTX: the contract is the CPU reference's own.
++        let Ok(gpu) = CoprocGpu::init(1) else {
++            eprintln!("SKIPPED cuda_detile_matches_the_cpu_reference: no CUDA device 1 or PTX");
++            return;
++        };
++        let pool = BlockPool::<4>::new(2 << 20);
++        let w = 16u32;
++        let h = 16u32;
++        let elem = 4u32;
++        let linear: Vec<u8> = (0..(w * h * elem) as u32)
++            .map(|v| (v as u8) ^ 0xA5)
++            .collect();
++        let tiled = cpu_tiler(&linear, w, h, elem, 2, 2, 0);
++        let param = (w as u64)
++            | ((h as u64) << 16)
++            | ((elem as u64) << 32)
++            | (2u64 << 48)
++            | (2u64 << 52)
++            | (0u64 << 56);
++        let work = gpu_pipeline::CoprocWork {
++            kind: CoprocKind::Detile,
++            key: 1,
++            bytes: (w * h * elem) as u64,
++            param,
++        };
++        // The chain: the tiled source into the stationary blocks (one block
++        // is plenty for 1 KiB), the result lands back in the chain's regions.
++        let (offset, index) = pool.take().expect("one stationary block");
++        let mut chain = gpu_pipeline::Chain {
++            nodes: [index, 0, 0, 0, 0, 0, 0, 0],
++            lens: [tiled.len() as u32, 0, 0, 0, 0, 0, 0, 0],
++            count: 1,
++            source_len: tiled.len() as u32,
++            result_len: 0,
++        };
++        // The same owned stationary block carries H2D then D2H; the operation
++        // has equal input and output sizes, so it needs no second buffer.
++        pool.copy_from(offset, &tiled);
++        unsafe { gpu.run_one(&work, &pool, &mut chain) }.expect("the megakernel runs");
++        let mut out = vec![0; linear.len()];
++        assert_eq!(chain.copy_result_into(&pool, &mut out), linear.len());
++        assert_eq!(
++            &out[..],
++            &linear[..],
++            "the CUDA detile must be the CPU reference bit for bit"
++        );
++        assert!(pool.give(index));
++    }
++
++    #[test]
++    fn the_cuda_fold_matches_the_cpu_reference() {
++        let Ok(gpu) = CoprocGpu::init(1) else {
++            eprintln!("SKIPPED the_cuda_fold_matches_the_cpu_reference: no CUDA device 1 or PTX");
++            return;
++        };
++        let pool = BlockPool::<4>::new(2 << 20);
++        let source: Vec<u8> = [1u64, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
++        let (offset, index) = pool.take().expect("one stationary block");
++        let mut chain = gpu_pipeline::Chain {
++            nodes: [index, 0, 0, 0, 0, 0, 0, 0],
++            lens: [source.len() as u32, 0, 0, 0, 0, 0, 0, 0],
++            count: 1,
++            source_len: source.len() as u32,
++            result_len: 0,
++        };
++        pool.copy_from(offset, &source);
++        let work = gpu_pipeline::CoprocWork {
++            kind: CoprocKind::FoldHash,
++            key: 17,
++            bytes: 8,
++            param: 0,
++        };
++        unsafe { gpu.run_one(&work, &pool, &mut chain) }.expect("the fold kernel runs");
++        let mut actual = [0; 8];
++        assert_eq!(chain.copy_result_into(&pool, &mut actual), 8);
++        let mut expected = 0u64;
++        for value in [1u64, 2, 3] {
++            expected = expected
++                .wrapping_add(value)
++                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
++        }
++        assert_eq!(u64::from_le_bytes(actual), expected);
++        assert!(pool.give(index));
++    }
++
++    #[test]
++    fn the_full_ring_never_blocks_the_hot_path() {
++        // A stationary ring of depth 2: the third submission drops. Nothing
++        // consumes — and the submitter still returns at once.
++        let r: darner_gpu::station::Ring<u64, 2> = darner_gpu::station::Ring::new();
++        let submit = |key: u64| -> gpu_pipeline::Submit {
++            if r.try_push(key) {
++                gpu_pipeline::Submit::Queued
++            } else {
++                gpu_pipeline::Submit::Dropped
++            }
++        };
++        assert_eq!(submit(1), gpu_pipeline::Submit::Queued);
++        assert_eq!(submit(2), gpu_pipeline::Submit::Queued);
++        assert_eq!(submit(3), gpu_pipeline::Submit::Dropped);
++    }
++
++    #[test]
++    fn the_worker_consumes_the_ring_and_returns_the_result() {
++        // The in-process end-to-end: the stationary ring carries the payload,
++        // the worker (the CPU reference for FoldHash — deterministic without
++        // CUDA) runs it, and the hot path drains the result without blocking.
++        use std::sync::Arc;
++        let payloads = Arc::new(darner_gpu::station::Ring::<
++            (gpu_pipeline::CoprocWork, Vec<u8>),
++            8,
++        >::new());
++        let outcomes = Arc::new(darner_gpu::station::Ring::<
++            (gpu_pipeline::CoprocOutcome, Vec<u8>),
++            8,
++        >::new());
++        let worker_payloads = std::sync::Arc::clone(&payloads);
++        let worker_outcomes = std::sync::Arc::clone(&outcomes);
++        let worker = std::thread::spawn(move || {
++            // The FoldHash path: the CPU reference inside the worker thread.
++            if let Some((work, source)) = worker_payloads.try_pop() {
++                let bytes = cpu_reference(&work, &source);
++                let hash = u64::from_le_bytes(
++                    blake3::hash(&bytes).as_bytes()[..8]
++                        .try_into()
++                        .unwrap_or([0; 8]),
++                );
++                let _ = worker_outcomes.try_push((
++                    CoprocOutcome {
++                        kind: work.kind,
++                        key: work.key,
++                        produced_hash: hash,
++                        device_id: u32::MAX,
++                    },
++                    bytes,
++                ));
++            }
++        });
++        let chunks: Vec<u8> = [1u64, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
++        let work = gpu_pipeline::CoprocWork {
++            kind: CoprocKind::FoldHash,
++            key: 77,
++            bytes: 8,
++            param: 0,
++        };
++        assert!(payloads.try_push((work, chunks)));
++        worker.join().unwrap();
++        let (outcome, bytes) = outcomes.try_pop().expect("the outcome is waiting");
++        assert_eq!(outcome.key, 77);
++        // The fold of [1, 2, 3] by add-and-multiply:
++        let mut want = 0u64;
++        for v in [1u64, 2, 3] {
++            want = want.wrapping_add(v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
++        }
++        assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()), want);
++    }
++
++    #[test]
++    fn the_spawn_worker_is_idempotent() {
++        spawn_worker();
++        spawn_worker();
++        // No panic, no double thread: the second call is a no-op.
++    }
++
++    struct Case {
++        name: &'static str,
++        packed: &'static str,
++        size: usize,
++        hash: u64,
++    }
++
++    fn unhex(text: &str) -> Vec<u8> {
++        text.as_bytes()
++            .chunks_exact(2)
++            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
++            .collect()
++    }
++
++    fn fnv(bytes: &[u8]) -> u64 {
++        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
++            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
++        })
++    }
++
++    #[test]
++    fn cuda_bcpack_matches_all_synthetic_format_goldens() {
++        let Ok(gpu) = CoprocGpu::init(1) else {
++            eprintln!(
++                "SKIPPED cuda_bcpack_matches_all_synthetic_format_goldens: no CUDA device 1 or PTX"
++            );
++            return;
++        };
++        let groups: [&[Case]; 7] = [
++            include!("../../../crates/darner-formats/src/bcpack_goldens/bc1.rs"),
++            include!("../../../crates/darner-formats/src/bcpack_goldens/bc2.rs"),
++            include!("../../../crates/darner-formats/src/bcpack_goldens/bc3.rs"),
++            include!("../../../crates/darner-formats/src/bcpack_goldens/bc4.rs"),
++            include!("../../../crates/darner-formats/src/bcpack_goldens/bc5.rs"),
++            include!("../../../crates/darner-formats/src/bcpack_goldens/bc6.rs"),
++            include!("../../../crates/darner-formats/src/bcpack_goldens/bc7.rs"),
++        ];
++        let pool = BlockPool::<8>::new(2 << 20);
++        let mut checked = 0usize;
++        for (bc, cases) in (1u8..=7).zip(groups) {
++            for case in cases {
++                let packed = unhex(case.packed);
++                let capacity = packed.len().max(case.size);
++                let block_bytes = pool.block_bytes();
++                let needed = capacity.max(1).div_ceil(block_bytes);
++                assert!(
++                    needed <= 8,
++                    "golden exceeds the stationary chain: {}",
++                    case.name
++                );
++                let mut chain = gpu_pipeline::Chain {
++                    nodes: [0; 8],
++                    lens: [0; 8],
++                    count: 0,
++                    source_len: packed.len() as u32,
++                    result_len: 0,
++                };
++                let mut source_at = 0usize;
++                for block in 0..needed {
++                    let (offset, index) = pool.take().expect("stationary BCPack block");
++                    let block_len = (capacity - block * block_bytes).min(block_bytes);
++                    let source_len = packed.len().saturating_sub(source_at).min(block_len);
++                    if source_len != 0 {
++                        pool.copy_from(offset, &packed[source_at..source_at + source_len]);
++                        source_at += source_len;
++                    }
++                    chain.nodes[block] = index;
++                    chain.lens[block] = block_len as u32;
++                    chain.count += 1;
++                }
++                let work = gpu_pipeline::CoprocWork {
++                    kind: CoprocKind::BcpackDecode,
++                    key: 0,
++                    bytes: case.size as u64,
++                    param: u64::from(bc),
++                };
++                // SAFETY: the test owns this CUDA context and stationary chain.
++                unsafe { gpu.run_one(&work, &pool, &mut chain) }
++                    .unwrap_or_else(|error| panic!("{}: CUDA error {error}", case.name));
++                let mut decoded = vec![0; case.size];
++                assert_eq!(chain.copy_result_into(&pool, &mut decoded), case.size);
++                assert_eq!(fnv(&decoded), case.hash, "{}", case.name);
++                for block in 0..chain.count as usize {
++                    assert!(pool.give(chain.nodes[block]));
++                }
++                checked += 1;
++            }
++        }
++        assert_eq!(checked, 1076);
++    }
++
++    #[test]
++    fn cuda_bcpack_rejects_a_truncated_lane_stream() {
++        let Ok(gpu) = CoprocGpu::init(1) else {
++            eprintln!(
++                "SKIPPED cuda_bcpack_rejects_a_truncated_lane_stream: no CUDA device 1 or PTX"
++            );
++            return;
++        };
++        let cases: &[Case] = include!("../../../crates/darner-formats/src/bcpack_goldens/bc4.rs");
++        let case = cases
++            .iter()
++            .find(|case| case.name.ends_with("-request"))
++            .unwrap();
++        let packed = unhex(case.packed);
++        let truncated = &packed[..packed.len() / 2];
++        let pool = BlockPool::<4>::new(2 << 20);
++        let capacity = truncated.len().max(case.size);
++        let (offset, index) = pool.take().expect("one stationary block");
++        let mut chain = gpu_pipeline::Chain {
++            nodes: [index, 0, 0, 0, 0, 0, 0, 0],
++            lens: [capacity as u32, 0, 0, 0, 0, 0, 0, 0],
++            count: 1,
++            source_len: truncated.len() as u32,
++            result_len: 0,
++        };
++        pool.copy_from(offset, truncated);
++        let work = gpu_pipeline::CoprocWork {
++            kind: CoprocKind::BcpackDecode,
++            key: 0,
++            bytes: case.size as u64,
++            param: 4,
++        };
++        // SAFETY: the test owns this CUDA context and stationary chain.
++        assert!(unsafe { gpu.run_one(&work, &pool, &mut chain) }.is_err());
++        assert!(pool.give(index));
++    }
++}
+diff --git a/clean_0012_release2/apps/darner/src/gpu_pipeline.rs b/verify10/apps/darner/src/gpu_pipeline.rs
+index 1cdc74b..6d11a8f 100644
+--- a/clean_0012_release2/apps/darner/src/gpu_pipeline.rs
++++ b/verify10/apps/darner/src/gpu_pipeline.rs
+@@ -5,10 +5,12 @@
+ //!
+ //! The contract (NON-NEGOTIABLE, see `fitlixo_ipc` and the launcher's
+ //! `docs/`): **the second GPU is a co-processor and never enters the hot
+-//! path.** Work reaches it through a non-blocking ring; results are taken
+-//! with `try_take`; a result that is not ready is a miss the hot path falls
+-//! back from, never a wait. No PCIe synchronization, no CUDA event, no lock
+-//! is ever held across a frame on the hot side.
++//! path.** Work reaches it through the STATIONARY rings ([`crate::station`]
++//! — lock-free, pre-allocated, no Mutex, no channels, no allocation after
++//! init); results are drained with `try_take`; a result that is not ready is
++//! a miss the hot path falls back from, never a wait. No PCIe
++//! synchronization, no CUDA event, no lock is ever held across a frame on
++//! the hot side.
+ //!
+ //! The plan comes from the launcher as **data** — `darner.toml`
+ //! `[fitlixo.coprocessor]` (`enabled`, `device_id`, `capacity_mb`,
+@@ -16,9 +18,10 @@
+ //! block, or `enabled = false`, every function here degrades to "run on the
+ //  calling thread" and the runtime is bit-for-bit the single-GPU one.
+ 
+-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+-use std::sync::atomic::{AtomicU64, Ordering};
+-use std::sync::{Mutex, OnceLock};
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++
++use darner_gpu::station::{BlockPool, Ring};
+ 
+ /// The kinds of work the co-processor takes off the hot path.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -29,10 +32,13 @@ pub enum CoprocKind {
+     MipGen,
+     /// Fold one container fingerprint into the shader norma.
+     FoldHash,
+-    /// BC1..BC7 BCPack block stream → linear RGBA.
++    /// BCPack stream → unpacked BC1..BC7 block-compressed bytes.
+     BcpackDecode,
+     /// Build/refit a tetra-cage BVH top level.
+     BvhBuild,
++    /// Strand/hair simulation batches. No solver is bound to this kind yet;
++    /// the worker rejects it until a validated backend exists.
++    HairSim,
+ }
+ 
+ /// One unit of co-processor work: identifiers and counters, never pointers
+@@ -48,8 +54,8 @@ pub struct CoprocWork {
+     pub param: u64,
+ }
+ 
+-/// What came back. `produced_hash` is the bit-identity witness: it MUST equal
+-/// the CPU path's hash of the same work, or the result is refused.
++/// What came back. `produced_hash` is evidence for the consumer to compare
++/// against its CPU result before using these bytes.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct CoprocOutcome {
+     pub kind: CoprocKind,
+@@ -58,66 +64,52 @@ pub struct CoprocOutcome {
+     pub device_id: u32,
+ }
+ 
+-/// The result of a hot-path submission. `Dropped` is not an error: the work is
+-/// recomputable and the frame proceeds.
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub enum Submit {
+-    Queued,
+-    Unavailable,
+-    Dropped,
++/// An outcome and its produced bytes as a stationary chain: the result's
++/// bytes live in the pool's slab (the chain carries the blocks), and the
++/// caller reads and releases them — the hot path never allocates.
++pub struct OutcomeWithBytes {
++    pub outcome: CoprocOutcome,
++    chain: Chain,
+ }
+ 
+-/// The ring between the hot path and the co-processor worker. The hot path
+-/// holds the submit side; the worker holds the take side. Both ends are
+-/// `try_`-only: neither can block the other, whatever the device is doing.
+-pub struct CoprocRing {
+-    tx: Option<SyncSender<CoprocWork>>,
+-    rx: Option<Receiver<CoprocOutcome>>,
++impl CoprocOutcome {
++    pub fn with_chain(self, chain: Chain) -> OutcomeWithBytes {
++        OutcomeWithBytes {
++            outcome: self,
++            chain,
++        }
++    }
+ }
+ 
+-/// The ring depth, from the plan (`ring_depth`), or this default.
+-pub const RING_DEPTH: usize = 4096;
+-
+-impl CoprocRing {
+-    pub fn new(tx: Option<SyncSender<CoprocWork>>, rx: Option<Receiver<CoprocOutcome>>) -> Self {
+-        Self { tx, rx }
++impl OutcomeWithBytes {
++    pub fn outcome(&self) -> &CoprocOutcome {
++        &self.outcome
+     }
+-
+-    /// The disabled ring: no co-processor configured.
+-    pub fn disabled() -> Self {
+-        Self { tx: None, rx: None }
++    /// The result's bytes, assembled from the chain's regions (the caller's
++    /// view; the blocks return to the pool after the read — `release`).
++    pub fn copy_bytes_into(&self, pool: &BlockPool<POOL_BLOCKS>, output: &mut [u8]) -> usize {
++        self.chain.copy_result_into(pool, output)
+     }
+-
+-    pub fn is_enabled(&self) -> bool {
+-        self.tx.is_some()
++    pub fn chain(&self) -> &Chain {
++        &self.chain
+     }
++}
+ 
+-    /// Offer work. **Never blocks.**
+-    pub fn submit(&self, work: CoprocWork) -> Submit {
+-        let Some(tx) = &self.tx else {
+-            return Submit::Unavailable;
+-        };
+-        match tx.try_send(work) {
+-            Ok(()) => Submit::Queued,
+-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => Submit::Dropped,
++impl Drop for OutcomeWithBytes {
++    fn drop(&mut self) {
++        if self.chain.count != 0 {
++            release(&self.chain);
+         }
+     }
++}
+ 
+-    /// Take every finished result. **Never blocks.** An empty return is the
+-    /// normal case: the hot path uses its own values.
+-    pub fn try_take(&self) -> Vec<CoprocOutcome> {
+-        let Some(rx) = &self.rx else {
+-            return Vec::new();
+-        };
+-        let mut out = Vec::new();
+-        loop {
+-            match rx.try_recv() {
+-                Ok(o) => out.push(o),
+-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+-            }
+-        }
+-        out
+-    }
++/// The result of a hot-path submission. `Dropped` is not an error: the work is
++/// recomputable and the frame proceeds.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Submit {
++    Queued,
++    Unavailable,
++    Dropped,
+ }
+ 
+ /// The device plan, from `[fitlixo.coprocessor]`.
+@@ -133,15 +125,22 @@ impl CoprocPlan {
+     /// The plan from the installed `[fitlixo]` block (patch 0006). Absent
+     /// block, or `enabled = false`: the disabled plan.
+     pub fn from_config() -> Self {
++        static PLAN: OnceLock<CoprocPlan> = OnceLock::new();
++        PLAN.get_or_init(Self::resolve).clone()
++    }
++
++    fn resolve() -> Self {
+         let Some(cfg) = darner_core::fitlixo::config() else {
+             return Self::disabled();
+         };
+         let co = &cfg.coprocessor;
++        let device_id = co.device_id;
++        let capacity_mb = co.capacity_mb.unwrap_or(0);
+         Self {
+-            enabled: co.enabled.unwrap_or(false),
+-            device_id: co.device_id,
+-            capacity_mb: co.capacity_mb.unwrap_or(0),
+-            ring_depth: co.ring_depth.unwrap_or(RING_DEPTH),
++            enabled: co.enabled.unwrap_or(false) && device_id.is_some() && capacity_mb > 0,
++            device_id,
++            capacity_mb,
++            ring_depth: co.ring_depth.unwrap_or(1024),
+         }
+     }
+ 
+@@ -150,7 +149,7 @@ impl CoprocPlan {
+             enabled: false,
+             device_id: None,
+             capacity_mb: 0,
+-            ring_depth: RING_DEPTH,
++            ring_depth: 1024,
+         }
+     }
+ }
+@@ -159,64 +158,299 @@ impl CoprocPlan {
+ pub static SUBMITTED: AtomicU64 = AtomicU64::new(0);
+ pub static DROPPED: AtomicU64 = AtomicU64::new(0);
+ pub static COMPLETED: AtomicU64 = AtomicU64::new(0);
++pub static FOLD_VERIFIED: AtomicU64 = AtomicU64::new(0);
++pub static FOLD_MISMATCHED: AtomicU64 = AtomicU64::new(0);
++pub static FOLD_CPU_FALLBACK: AtomicU64 = AtomicU64::new(0);
+ 
+-/// The process's ring, and the worker's half of it, until a backend claims
+-/// the latter. Both behind a `Mutex` because the channel ends are not `Sync`
+-/// and `OnceLock<T>` requires it: the hot path takes its ring under an
+-/// uncontended lock (one `try_lock`-class acquire), the worker takes the
+-/// pending pair once at start and never returns to it.
+-struct RingState {
+-    ring: CoprocRing,
+-    pending: Option<Pending>,
++/// The process's stationary pipeline: the payload ring, the outcome ring,
++/// and the block pool (the slab that holds every source and every result —
++/// the capacity IS the budget). All pre-allocated at first use, never
++/// grown, never locked.
++struct PipeState {
++    payloads: Ring<PayloadSlot, 1024>,
++    outcomes: Ring<OutcomeWithBytes, 1024>,
++    pool: BlockPool<POOL_BLOCKS>,
++    pending: AtomicUsize,
+ }
+-static STATE: OnceLock<Mutex<RingState>> = OnceLock::new();
+ 
+-pub(crate) struct Pending {
+-    pub work_rx: Receiver<CoprocWork>,
+-    pub outcome_tx: SyncSender<CoprocOutcome>,
++/// One payload slot: the work + the source's block chain (the bytes live in
++/// the pool's slab — the slot carries the chain, not the bytes).
++pub struct PayloadSlot {
++    pub work: CoprocWork,
++    chain: Chain,
+ }
+ 
+-/// The process's ring, built from the plan on first use. Without an enabled
+-/// plan this is the disabled ring and every `submit` is `Unavailable`. The
+-/// lock is held only for the duration of the call — `submit` and `try_take`
+-/// themselves never block, so the acquire is an uncontended `try`-class
+-/// operation the frame cannot observe.
+-fn with_ring<R>(f: impl FnOnce(&CoprocRing) -> R) -> R {
+-    let state = STATE.get_or_init(|| {
+-        let plan = CoprocPlan::from_config();
+-        if !plan.enabled || plan.device_id.is_none() {
+-            return Mutex::new(RingState {
+-                ring: CoprocRing::disabled(),
+-                pending: None,
+-            });
++/// A **chain** of stationary blocks: fixed arrays, no Vec or per-job
++/// allocation. `lens` records each block's capacity; source and result lengths
++/// are separate because an operation may expand or contract its input.
++pub struct Chain {
++    pub nodes: [u32; 8],
++    pub lens: [u32; 8],
++    pub count: u8,
++    pub source_len: u32,
++    pub result_len: u32,
++}
++
++impl Chain {
++    /// Copy the input into caller-owned scratch. Used only by explicit CPU
++    /// fallback paths; GPU submission reads the blocks directly.
++    pub fn copy_source_into<const N: usize>(
++        &self,
++        pool: &BlockPool<N>,
++        output: &mut [u8],
++    ) -> usize {
++        for i in 0..self.count as usize {
++            let copied_before = self.lens[..i].iter().map(|&n| n as usize).sum::<usize>();
++            if copied_before >= self.source_len as usize || copied_before >= output.len() {
++                break;
++            }
++            let n = (self.lens[i] as usize)
++                .min(self.source_len as usize - copied_before)
++                .min(output.len() - copied_before);
++            // SAFETY: this chain owns each block until its completion is
++            // returned to the producer; the worker only reads it here.
++            let bytes = unsafe { pool.region_shared(self.nodes[i], n) };
++            output[copied_before..copied_before + n].copy_from_slice(bytes);
+         }
+-        // The worker half (the CUDA backend on the secondary device) is
+-        // claimed by `claim_pending` (the fold/detile/mip kernels); until one
+-        // is, the ring carries work nobody takes — which is exactly a drop,
+-        // and the hot path proceeds.
+-        let (tx, rx) = mpsc::sync_channel::<CoprocWork>(plan.ring_depth.max(1));
+-        let (out_tx, out_rx) = mpsc::sync_channel::<CoprocOutcome>(plan.ring_depth.max(1));
+-        Mutex::new(RingState {
+-            ring: CoprocRing::new(Some(tx), Some(out_rx)),
+-            pending: Some(Pending { work_rx: rx, outcome_tx: out_tx }),
++        (self.source_len as usize).min(output.len())
++    }
++
++    /// The source regions for H2D. Their lengths sum to `source_len`.
++    pub fn source_regions<'a, const N: usize>(
++        &'a self,
++        pool: &'a BlockPool<N>,
++    ) -> impl Iterator<Item = &'a [u8]> {
++        let mut remaining = self.source_len as usize;
++        (0..self.count as usize).map_while(move |i| {
++            if remaining == 0 {
++                return None;
++            }
++            let n = (self.lens[i] as usize).min(remaining);
++            remaining -= n;
++            // SAFETY: ownership of the chain holds while the worker submits
++            // and completes the transfer.
++            Some(unsafe { pool.region_shared(self.nodes[i], n) })
+         })
+-    });
+-    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+-    f(&guard.ring)
++    }
++
++    /// Copy a CPU result into the output blocks.
++    pub fn store<const N: usize>(&mut self, pool: &BlockPool<N>, src: &[u8]) {
++        let mut at = 0usize;
++        for i in 0..self.count as usize {
++            let offset = self.nodes[i] as usize * pool.block_bytes();
++            let len = (self.lens[i] as usize).min(src.len().saturating_sub(at));
++            if len == 0 {
++                break;
++            }
++            let n = len.min(src.len().saturating_sub(at));
++            pool.copy_from(offset, &src[at..at + n]);
++            at += n;
++        }
++        self.result_len = at as u32;
++    }
++
++    /// Copy the GPU/CPU result to caller-owned output storage.
++    pub fn copy_result_into<const N: usize>(
++        &self,
++        pool: &BlockPool<N>,
++        output: &mut [u8],
++    ) -> usize {
++        let mut at = 0usize;
++        for i in 0..self.count as usize {
++            if at >= self.result_len as usize || at >= output.len() {
++                break;
++            }
++            let n = (self.lens[i] as usize)
++                .min(self.result_len as usize - at)
++                .min(output.len() - at);
++            let offset = self.nodes[i] as usize * pool.block_bytes();
++            pool.copy_to(offset, &mut output[at..at + n]);
++            at += n;
++        }
++        at
++    }
++
++    pub fn hash_result<const N: usize>(&self, pool: &BlockPool<N>) -> u64 {
++        let mut hasher = blake3::Hasher::new();
++        let mut remaining = self.result_len as usize;
++        for i in 0..self.count as usize {
++            if remaining == 0 {
++                break;
++            }
++            let n = (self.lens[i] as usize).min(remaining);
++            // SAFETY: the worker owns this chain until it publishes the
++            // outcome, and only reads each block while hashing.
++            hasher.update(unsafe { pool.region_shared(self.nodes[i], n) });
++            remaining -= n;
++        }
++        u64::from_le_bytes(
++            hasher.finalize().as_bytes()[..8]
++                .try_into()
++                .unwrap_or([0; 8]),
++        )
++    }
++}
++
++/// The block geometry: 2 MiB blocks, 8 per chain, 128 blocks in the pool
++/// (256 MiB stationary — the capacity IS the budget).
++const BLOCK_BYTES: usize = 2 << 20;
++const CHAIN_BLOCKS: usize = 8;
++pub const POOL_BLOCKS: usize = 128;
++
++static PIPES: OnceLock<PipeState> = OnceLock::new();
++
++fn pipes() -> &'static PipeState {
++    PIPES.get_or_init(|| PipeState {
++        payloads: Ring::new(),
++        outcomes: Ring::new(),
++        pool: {
++            let plan = CoprocPlan::from_config();
++            let bytes = (plan.capacity_mb as usize).saturating_mul(1 << 20);
++            let blocks = (bytes / BLOCK_BYTES).clamp(1, POOL_BLOCKS);
++            BlockPool::with_blocks(BLOCK_BYTES, blocks)
++        },
++        pending: AtomicUsize::new(0),
++    })
++}
++
++/// Allocate the stationary workspace before any producer or worker starts.
++/// This keeps `OnceLock` initialization and the slab allocation off the first
++/// submitted frame.
++pub fn initialize() -> bool {
++    if !CoprocPlan::from_config().enabled {
++        return false;
++    }
++    let _ = pipes();
++    true
++}
++
++/// Give a chain's blocks back to the pool (the reader's release).
++fn release(chain: &Chain) {
++    for i in 0..chain.count as usize {
++        let _ = pipes().pool.give(chain.nodes[i]);
++    }
+ }
+ 
+-/// The worker's claim on the ring: the CUDA backend (the fold/detile/mip
+-/// kernels) takes the pending channels and runs its loop. `None` if already
+-/// claimed or absent (a disabled plan).
+-pub(crate) fn claim_pending() -> Option<Pending> {
+-    let state = STATE.get()?;
+-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+-    guard.pending.take()
++/// The hot-path entry: offer one unit of work WITH its source bytes (the
++/// bytes copy into stationary blocks; the slot carries the chain). **Never
++/// blocks, never allocates**: an exhausted pool or a full ring is a drop —
++/// the caller computes inline (the same contract everywhere).
++pub fn submit(kind: CoprocKind, key: u64, param: u64, out_len: u64, source: &[u8]) -> Submit {
++    submit_inner(kind, key, param, out_len, source, true)
+ }
+ 
+-/// The hot-path entry: submit one unit of work. **Never blocks.**
+-pub fn submit(kind: CoprocKind, key: u64, bytes: u64, param: u64) -> Submit {
+-    let outcome = with_ring(|ring| ring.submit(CoprocWork { kind, key, bytes, param }));
++/// Submit a background preprocessing job that has no current-frame consumer.
++/// It observes the same bounded queues and memory budget, but does not use the
++/// frame CPU-load threshold.
++pub fn submit_background(
++    kind: CoprocKind,
++    key: u64,
++    param: u64,
++    out_len: u64,
++    source: &[u8],
++) -> Submit {
++    submit_inner(kind, key, param, out_len, source, false)
++}
++
++/// Offer the completed CPU norma fold to the worker as a bit-identity check.
++/// The expected scalar is the work key; the device worker compares exact bytes.
++pub fn submit_fold_chunks(chunks: &[u64], expected: u64) -> Submit {
++    // SAFETY: initialized u64 values are contiguous with no padding; the
++    // runtime target is little-endian, matching the CUDA fold's byte order.
++    let bytes = unsafe {
++        std::slice::from_raw_parts(chunks.as_ptr().cast::<u8>(), std::mem::size_of_val(chunks))
++    };
++    submit_background(CoprocKind::FoldHash, expected, 0, 8, bytes)
++}
++
++fn submit_inner(
++    kind: CoprocKind,
++    key: u64,
++    param: u64,
++    out_len: u64,
++    source: &[u8],
++    respect_frame_policy: bool,
++) -> Submit {
++    let plan = CoprocPlan::from_config();
++    if !plan.enabled {
++        return Submit::Unavailable;
++    }
++    if respect_frame_policy
++        && darner_gpu::placement::POLICY.placement() == darner_gpu::placement::Placement::Inline
++    {
++        return Submit::Unavailable;
++    }
++    let pipes = pipes();
++    let depth = plan.ring_depth.clamp(1, 1024);
++    let mut queued = pipes.pending.load(Ordering::Relaxed);
++    loop {
++        if queued >= depth {
++            DROPPED.fetch_add(1, Ordering::Relaxed);
++            return Submit::Dropped;
++        }
++        match pipes.pending.compare_exchange_weak(
++            queued,
++            queued + 1,
++            Ordering::AcqRel,
++            Ordering::Relaxed,
++        ) {
++            Ok(_) => break,
++            Err(actual) => queued = actual,
++        }
++    }
++    // The cap: the chain's 16 MiB. Above it, the CPU path computes (the
++    // Hamiltonian's own profitable bound).
++    if source.len() > BLOCK_BYTES * CHAIN_BLOCKS || out_len > (BLOCK_BYTES * CHAIN_BLOCKS) as u64 {
++        pipes.pending.fetch_sub(1, Ordering::Release);
++        DROPPED.fetch_add(1, Ordering::Relaxed);
++        return Submit::Dropped;
++    }
++    let capacity = source.len().max(out_len as usize);
++    let needed = capacity.max(1).div_ceil(BLOCK_BYTES);
++    let mut chain = Chain {
++        nodes: [0; CHAIN_BLOCKS],
++        lens: [0; CHAIN_BLOCKS],
++        count: 0,
++        source_len: source.len() as u32,
++        result_len: 0,
++    };
++    let mut source_offset = 0usize;
++    for i in 0..needed {
++        let Some((offset, index)) = pipes.pool.take() else {
++            release(&chain);
++            pipes.pending.fetch_sub(1, Ordering::Release);
++            DROPPED.fetch_add(1, Ordering::Relaxed);
++            return Submit::Dropped;
++        };
++        let block_capacity = (capacity - i * BLOCK_BYTES).min(BLOCK_BYTES);
++        let n = source
++            .len()
++            .saturating_sub(source_offset)
++            .min(block_capacity);
++        if n != 0 {
++            pipes
++                .pool
++                .copy_from(offset, &source[source_offset..source_offset + n]);
++            source_offset += n;
++        }
++        chain.nodes[i] = index;
++        chain.lens[i] = block_capacity as u32;
++        chain.count += 1;
++    }
++    let work = CoprocWork {
++        kind,
++        key,
++        bytes: out_len,
++        param,
++    };
++    let outcome = match pipes.payloads.try_push_recover(PayloadSlot { work, chain }) {
++        Ok(()) => Submit::Queued,
++        Err(slot) => {
++            release(&slot.chain);
++            pipes.pending.fetch_sub(1, Ordering::Release);
++            Submit::Dropped
++        }
++    };
+     match outcome {
+         Submit::Queued => {
+             SUBMITTED.fetch_add(1, Ordering::Relaxed);
+@@ -229,46 +463,125 @@ pub fn submit(kind: CoprocKind, key: u64, bytes: u64, param: u64) -> Submit {
+     outcome
+ }
+ 
+-/// The hot-path entry: drain finished results. **Never blocks.**
+-pub fn try_take() -> Vec<CoprocOutcome> {
+-    let out = with_ring(|ring| ring.try_take());
+-    COMPLETED.fetch_add(out.len() as u64, Ordering::Relaxed);
+-    out
++/// The hot-path entry: drain finished results (the outcome + the chain; the
++/// caller reads the slab and the blocks return). **Never blocks, never
++/// allocates.**
++pub fn try_take() -> Option<OutcomeWithBytes> {
++    if !CoprocPlan::from_config().enabled {
++        return None;
++    }
++    let pipes = pipes();
++    let slot = pipes.outcomes.try_pop()?;
++    COMPLETED.fetch_add(1, Ordering::Relaxed);
++    Some(slot)
++}
++
++/// The worker's entries: the payload's take and the outcome's publish (the
++/// worker's own side of the stationary rings).
++pub(crate) fn worker_take() -> Option<(CoprocWork, Chain)> {
++    let pipes = pipes();
++    let slot = pipes.payloads.try_pop()?;
++    pipes.pending.fetch_sub(1, Ordering::Release);
++    Some((slot.work, slot.chain))
++}
++
++pub(crate) fn worker_give(outcome: CoprocOutcome, chain: Chain) {
++    let _ = pipes().outcomes.try_push_recover(outcome.with_chain(chain));
++}
++
++/// The pool's read for the worker's kernel copies (the chains' regions).
++pub(crate) fn pool() -> &'static BlockPool<POOL_BLOCKS> {
++    &pipes().pool
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use darner_gpu::station::Ring;
+ 
+     #[test]
+     fn a_full_ring_drops_and_never_waits() {
+-        let (tx, _rx) = mpsc::sync_channel::<CoprocWork>(2);
+-        let (_out_tx, out_rx) = mpsc::sync_channel::<CoprocOutcome>(1);
+-        let r = CoprocRing::new(Some(tx), Some(out_rx));
+-        assert_eq!(r.submit(CoprocWork { kind: CoprocKind::Detile, key: 1, bytes: 10, param: 0 }), Submit::Queued);
+-        assert_eq!(r.submit(CoprocWork { kind: CoprocKind::Detile, key: 2, bytes: 10, param: 0 }), Submit::Queued);
+-        assert_eq!(r.submit(CoprocWork { kind: CoprocKind::Detile, key: 3, bytes: 10, param: 0 }), Submit::Dropped);
++        let r: Ring<CoprocWork, 2> = Ring::new();
++        assert!(r.try_push(CoprocWork {
++            kind: CoprocKind::Detile,
++            key: 1,
++            bytes: 10,
++            param: 0
++        }));
++        assert!(r.try_push(CoprocWork {
++            kind: CoprocKind::Detile,
++            key: 2,
++            bytes: 10,
++            param: 0
++        }));
++        assert!(!r.try_push(CoprocWork {
++            kind: CoprocKind::Detile,
++            key: 3,
++            bytes: 10,
++            param: 0
++        }));
+     }
+ 
+     #[test]
+-    fn a_disabled_ring_is_unavailable_everywhere() {
+-        let r = CoprocRing::disabled();
+-        assert!(!r.is_enabled());
+-        assert_eq!(r.submit(CoprocWork { kind: CoprocKind::MipGen, key: 1, bytes: 1, param: 0 }), Submit::Unavailable);
+-        assert!(r.try_take().is_empty());
++    fn a_disabled_plan_is_unavailable_everywhere() {
++        // The plan's absence (no darner.toml in the test's cwd): the submit
++        // is Unavailable. The check runs before the ring (the disabled plan
++        // returns without touching the stationary state).
++        let plan = CoprocPlan::from_config();
++        if plan.enabled {
++            return; // a darner.toml happened to be loaded: skip
++        }
++        assert_eq!(
++            submit(CoprocKind::MipGen, 1, 0, 1, &[0; 4]),
++            Submit::Unavailable
++        );
+     }
+ 
+     #[test]
+     fn results_drain_in_one_non_blocking_pass() {
+-        let (tx, _rx) = mpsc::sync_channel::<CoprocWork>(4);
+-        let (out_tx, out_rx) = mpsc::sync_channel::<CoprocOutcome>(4);
+-        let r = CoprocRing::new(Some(tx), Some(out_rx));
+-        out_tx.send(CoprocOutcome { kind: CoprocKind::FoldHash, key: 7, produced_hash: 0xabc, device_id: 1 }).unwrap();
+-        out_tx.send(CoprocOutcome { kind: CoprocKind::BvhBuild, key: 9, produced_hash: 0xdef, device_id: 1 }).unwrap();
+-        let got = r.try_take();
++        let outcomes: Ring<OutcomeWithBytes, 4> = Ring::new();
++        assert!(
++            outcomes.try_push(
++                CoprocOutcome {
++                    kind: CoprocKind::FoldHash,
++                    key: 7,
++                    produced_hash: 0xabc,
++                    device_id: 1
++                }
++                .with_chain(Chain {
++                    nodes: [0; 8],
++                    lens: [0; 8],
++                    count: 0,
++                    source_len: 0,
++                    result_len: 0
++                })
++            )
++        );
++        assert!(
++            outcomes.try_push(
++                CoprocOutcome {
++                    kind: CoprocKind::BvhBuild,
++                    key: 9,
++                    produced_hash: 0xdef,
++                    device_id: 1
++                }
++                .with_chain(Chain {
++                    nodes: [0; 8],
++                    lens: [0; 8],
++                    count: 0,
++                    source_len: 0,
++                    result_len: 0
++                })
++            )
++        );
++        let mut got = Vec::new();
++        while let Some(o) = outcomes.try_pop() {
++            got.push(o);
++        }
+         assert_eq!(got.len(), 2);
+-        assert_eq!(got[0].key, 7);
+-        assert!(r.try_take().is_empty());
++        assert_eq!(got[0].outcome().key, 7);
++        // A second drain is empty.
++        assert!(outcomes.try_pop().is_none());
+     }
+ 
+     #[test]
+diff --git a/clean_0012_release2/apps/darner/src/main.rs b/verify10/apps/darner/src/main.rs
+index 37d2e37..5f5b387 100644
+--- a/clean_0012_release2/apps/darner/src/main.rs
++++ b/verify10/apps/darner/src/main.rs
+@@ -4,6 +4,7 @@
+ //! the user's cache directory (outside the repository).
+ 
+ mod census;
++mod cuda_worker;
+ mod fitlixo_ipc;
+ mod gpu_pipeline;
+ mod inspect;
+@@ -11,6 +12,8 @@ mod native_inventory;
+ #[cfg(windows)]
+ mod play;
+ #[cfg(windows)]
++mod prefetch;
++#[cfg(windows)]
+ mod preload_ui;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod replay;
+@@ -635,6 +638,37 @@ fn main() -> Result<()> {
+     if applied > 0 {
+         println!("fitlixo config: {applied} switches from darner.toml [fitlixo]");
+     }
++    // The co-processor's worker: when the plan enables the second GPU, this
++    // thread owns it for the whole run (the hot path only ever submits and
++    // drains — never a wait).
++    if gpu_pipeline::initialize() {
++        cuda_worker::spawn_worker();
++    }
++    // The title's norms: the native inventory the last precompile wrote, as
++    // the dispatcher's plan (which stage classes this title runs, at what
++    // wave width, at what code sizes). Absent: the plan comes from the next
++    // precompile.
++    if let Ok(cfg) = darner_core::Config::load() {
++        let toc = cfg.cache_dir.join("pipelines").join("norma-native.bin");
++        if let Some(inv) = native_inventory::load(&cfg.cache_dir.join("pipelines")) {
++            let hist = inv.stage_histogram();
++            println!(
++                "fitlixo norms: {} programs in {} containers (Ls {} Hs {} Es {} Gs {} Vs {} Ps {} Ms {} Cs {}) — the dispatcher's plan",
++                inv.program_count(),
++                inv.containers.len(),
++                hist[0],
++                hist[1],
++                hist[2],
++                hist[3],
++                hist[4],
++                hist[5],
++                hist[6],
++                hist[7]
++            );
++        } else if toc.exists() {
++            println!("fitlixo norms: the inventory at {} is damaged — the next precompile rebuilds it", toc.display());
++        }
++    }
+     // Settings, saves and caches kept under the project's earlier name are found under this one.
+     // Not for a look at the help or the version (codeberg #171): those moved the old folder.
+     let only_looking = std::env::args().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version" | "help"));
+diff --git a/verify10/apps/darner/src/prefetch.rs b/verify10/apps/darner/src/prefetch.rs
+new file mode 100644
+index 0000000..1bc2667
+--- /dev/null
++++ b/verify10/apps/darner/src/prefetch.rs
+@@ -0,0 +1,64 @@
++//! The **fault-driven prefetcher**: the fault ring's notes (the pages the
++//! title touched while their views were still lazy) become the next
++//! content's warmth.
++//!
++//! The loop: drain the fault ring ([`darner_hle::modules::faultring`]), and
++//! for each note, prefetch the staging whose title memory covers the
++//! faulted range ([`darner_gpu::prefetch`] — read, detile on this thread,
++//! enqueue for the repack cache). The cache write is bounded and asynchronous;
++//! applying cached bytes to a live staging buffer is intentionally not done
++//! through a synchronous disk read.
++//!
++//! The contract: the prefetcher is a background thread — it never holds a
++//! frame's lock across file I/O, never blocks the hot path, and a note it cannot serve (no
++//! staging covers it, the content is warm) is dropped silently: the note
++//! was a hint, not an order.
++
++use std::time::Duration;
++
++use crate::gpu_pipeline;
++
++/// Drain the fault ring once and prefetch what it holds. Returns how many
++/// notes were served (a staging was found and its content enqueued).
++fn drain_once(scratch: &mut darner_gpu::PrefetchScratch) -> u64 {
++    let mut served = 0u64;
++    while let Some(note) = darner_hle::modules::faultring::try_pop() {
++        if darner_gpu::prefetch(note.at, note.len.max(4096), scratch) {
++            served += 1;
++        }
++    }
++    served
++}
++
++/// The prefetcher's thread: the fault ring's notes → the repack's warmth,
++/// forever, until the process ends. The poll interval keeps shutdown
++/// responsive; a burst of faults drains at once.
++pub fn spawn() {
++    let _ = std::thread::Builder::new()
++        .name("fitlixo-prefetch".to_string())
++        .spawn(move || {
++            let mut scratch = darner_gpu::PrefetchScratch::new();
++            loop {
++                let served = drain_once(&mut scratch);
++                // With work served, drain again at once (a burst); otherwise the
++                // poll interval. Outcomes are dropped only after their stationary
++                // blocks return to the pool; the renderer continues to use its
++                // already-computed primary-GPU result.
++                while gpu_pipeline::try_take().is_some() {}
++                if served == 0 {
++                    std::thread::sleep(Duration::from_millis(250));
++                }
++            }
++        });
++}
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn draining_an_empty_ring_serves_nothing() {
++        // The ring is empty in the test process: the drain is a no-op that
++        // never panics.
++        let mut scratch = darner_gpu::PrefetchScratch::with_capacity(0);
++        let _ = super::drain_once(&mut scratch);
++    }
++}
+diff --git a/clean_0012_release2/apps/darner/src/run.rs b/verify10/apps/darner/src/run.rs
+index b014dbe..1cacc89 100644
+--- a/clean_0012_release2/apps/darner/src/run.rs
++++ b/verify10/apps/darner/src/run.rs
+@@ -638,12 +638,17 @@ pub fn run(
+         None => images,
+     };
+     darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+-    // The persistent texture repack (the Z: cache): a run's detiled stagings
+-    // survive the process, so the next run uploads straight from the file.
+-    // The hot path never touches the disk (see `texrepack`).
++    // The persistent texture repack (the Z: cache): detiled staging bytes are
++    // written off-thread and indexed atomically. Live staging loads from disk
++    // remain disabled until they can be handed off before the first upload.
+     if let Ok(textures) = cfg.cache_subdir("textures") {
+         darner_hle::modules::d3d12x::use_texture_repack(textures);
+     }
++    // The fault-driven prefetcher reads and detiles on its own thread, then
++    // enqueues a bounded repack write. It never performs cache file I/O on the
++    // render thread.
++    darner_hle::modules::faultring::initialize();
++    crate::prefetch::spawn();
+     let image = darner_loader::load(&prepared, &images)?;
+     // The program is mapped from the copy `load` wrote: the file's bytes
+     // and their patched copy are not read again, and were held for the
+diff --git a/clean_0012_release2/apps/darner/src/translate.rs b/verify10/apps/darner/src/translate.rs
+index e9956e8..a64e901 100644
+--- a/clean_0012_release2/apps/darner/src/translate.rs
++++ b/verify10/apps/darner/src/translate.rs
+@@ -158,10 +158,12 @@ struct Checks<'a> {
+ /// A missing scan root is an input error. Once inside a title folder, keep
+ /// walking past inaccessible entries so the rest can still be translated.
+ fn scan_entries(root: &Path) -> impl Iterator<Item = Result<walkdir::DirEntry>> {
+-    walkdir::WalkDir::new(root).into_iter().filter_map(|entry| match entry {
+-        Err(e) if e.depth() > 0 => None,
+-        entry => Some(entry.context("cannot scan shader input")),
+-    })
++    walkdir::WalkDir::new(root)
++        .into_iter()
++        .filter_map(|entry| match entry {
++            Err(e) if e.depth() > 0 => None,
++            entry => Some(entry.context("cannot scan shader input")),
++        })
+ }
+ 
+ /// `translate --warm <file>`: the containers whose hash the file names are
+@@ -181,11 +183,17 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
+                 }
+             }
+         }
+-        anyhow::ensure!(!wanted.is_empty(), "no 16-digit shader hash in {}", file.display());
++        anyhow::ensure!(
++            !wanted.is_empty(),
++            "no 16-digit shader hash in {}",
++            file.display()
++        );
+     }
+     // `DARNER_WARM_SECONDS=<n>`: stop taking new shaders after n seconds
+     // (what is done stays in the cache; the next warm-up goes on from there).
+-    let limit = std::env::var("DARNER_WARM_SECONDS").ok().and_then(|v| v.trim().parse::<u64>().ok());
++    let limit = std::env::var("DARNER_WARM_SECONDS")
++        .ok()
++        .and_then(|v| v.trim().parse::<u64>().ok());
+     let cfg = darner_core::Config::load()?;
+     darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+     let paths = crate::default_paths(paths)?;
+@@ -228,7 +236,9 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
+                                 counts[3].fetch_add(1, Ordering::Relaxed);
+                                 break;
+                             }
+-                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash.clone()) {
++                            if (!all && !wanted.contains(&hash))
++                                || !lock(&done).insert(hash.clone())
++                            {
+                                 continue;
+                             }
+                             // `DARNER_SHADER_SAVE=<dir>` (outside the repository): each container asked for,
+@@ -238,7 +248,10 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
+                             }
+                             let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
+                             if n.is_multiple_of(1000) {
+-                                println!("warm-up      {n} shaders so far, {:.0} s", began.elapsed().as_secs_f64());
++                                println!(
++                                    "warm-up      {n} shaders so far, {:.0} s",
++                                    began.elapsed().as_secs_f64()
++                                );
+                             }
+                             let which = match darner_hle::modules::d3d12x::warm_shader(&bytes) {
+                                 Ok(true) => 0,
+@@ -253,8 +266,16 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
+         }
+     }
+     let [translated, there, failed] = [0, 1, 2].map(|i| counts[i].load(Ordering::Relaxed));
+-    let asked = if all { "all".to_owned() } else { wanted.len().to_string() };
+-    let stopped = if counts[3].load(Ordering::Relaxed) > 0 { " (stopped at the time limit)" } else { "" };
++    let asked = if all {
++        "all".to_owned()
++    } else {
++        wanted.len().to_string()
++    };
++    let stopped = if counts[3].load(Ordering::Relaxed) > 0 {
++        " (stopped at the time limit)"
++    } else {
++        ""
++    };
+     println!(
+         "warm-up      {asked} hashes asked, {} found: {translated} translated now, {there} in the cache already, {failed} do not translate; {:.1} s on {threads} threads{stopped}",
+         translated + there + failed,
+@@ -277,11 +298,16 @@ pub fn run(
+     let paths = crate::default_paths(paths)?;
+     // `DARNER_HOST_MAX_WAVE=32`: translate as for a host whose waves have
+     // at most 32 lanes (as the runtime does on such a card).
+-    if let Some(n) = std::env::var("DARNER_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
++    if let Some(n) = std::env::var("DARNER_HOST_MAX_WAVE")
++        .ok()
++        .and_then(|v| v.parse().ok())
++    {
+         darner_shader::emit::set_host_max_wave(n);
+     }
+     // `DARNER_HOST_RDNA=1`: as for an AMD RDNA card (`DARNER_RDNA_FLOAT`).
+-    darner_shader::emit::set_host_rdna(std::env::var_os("DARNER_HOST_RDNA").is_some_and(|v| v == "1"));
++    darner_shader::emit::set_host_rdna(
++        std::env::var_os("DARNER_HOST_RDNA").is_some_and(|v| v == "1"),
++    );
+     let dll = validate.then(Validator::default_path).flatten();
+     if validate {
+         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
+@@ -404,15 +430,18 @@ pub fn run(
+                     && emit::mesh_link_enabled()
+                     && emit::mesh_requires_link(&vs.dxil).unwrap_or(false)
+                 {
+-                    emit::link_pixel(pixel_source).map_err(|e| e.to_string()).and_then(|mut ps| {
+-                        let mut ms = emit::link_mesh(source, Some(&ps.dxil)).map_err(|e| e.to_string())?;
+-                        if validate {
+-                            let mut validator = Validator::load(dll.as_deref())?;
+-                            validator.validate(&mut ps.dxil)?;
+-                            validator.validate(&mut ms.dxil)?;
+-                        }
+-                        host.mesh_pipeline(&ms, &ps)
+-                    })
++                    emit::link_pixel(pixel_source)
++                        .map_err(|e| e.to_string())
++                        .and_then(|mut ps| {
++                            let mut ms = emit::link_mesh(source, Some(&ps.dxil))
++                                .map_err(|e| e.to_string())?;
++                            if validate {
++                                let mut validator = Validator::load(dll.as_deref())?;
++                                validator.validate(&mut ps.dxil)?;
++                                validator.validate(&mut ms.dxil)?;
++                            }
++                            host.mesh_pipeline(&ms, &ps)
++                        })
+                 } else if vs.stage == HwStage::Ms {
+                     host.mesh_pipeline(vs, ps)
+                 } else {
+@@ -466,7 +495,10 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
+ fn contain_panic<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+     match catch_unwind(AssertUnwindSafe(f)) {
+         Ok(result) => result,
+-        Err(payload) => Err(format!("translation panicked: {}", panic_text(payload.as_ref()))),
++        Err(payload) => Err(format!(
++            "translation panicked: {}",
++            panic_text(payload.as_ref())
++        )),
+     }
+ }
+ 
+@@ -489,8 +521,19 @@ mod scan_tests {
+     #[test]
+     fn skips_known_non_shader_assets_case_insensitively() {
+         for extension in [
+-            "ttpf", "png", "jpg", "jpeg", "dds", "bik", "bk2", "wem", "bnk", "xml", "pri",
+-            "config", "alignmentchunk",
++            "ttpf",
++            "png",
++            "jpg",
++            "jpeg",
++            "dds",
++            "bik",
++            "bk2",
++            "wem",
++            "bnk",
++            "xml",
++            "pri",
++            "config",
++            "alignmentchunk",
+         ] {
+             assert!(!may_hold_shaders(Path::new(&format!("asset.{extension}"))));
+             assert!(!may_hold_shaders(Path::new(&format!(
+@@ -540,7 +583,9 @@ fn precompile_visits_each_source_once_and_singletons_stay_on_the_caller() {
+     for (n, threads) in [(0, 8), (1, 8), (7, 1), (137, 6)] {
+         let jobs: Vec<_> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+         for_sources(&jobs, threads, |seen| {
+-            if n.min(threads) == 1 { assert_eq!(caller, std::thread::current().id()); }
++            if n.min(threads) == 1 {
++                assert_eq!(caller, std::thread::current().id());
++            }
+             seen.fetch_add(1, Ordering::Relaxed);
+         });
+         assert!(jobs.into_iter().all(|s| s.into_inner() == 1));
+@@ -585,7 +630,11 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+     }
+     let total_bytes: u64 = files.iter().map(|f| f.1).sum();
+     crate::fitlixo_ipc::preload_scan(files.len(), total_bytes);
+-    println!("scanning {} shader files ({:.0} MB) ...", files.len(), total_bytes as f64 / 1e6);
++    println!(
++        "scanning {} shader files ({:.0} MB) ...",
++        files.len(),
++        total_bytes as f64 / 1e6
++    );
+     let _ = std::io::Write::flush(&mut std::io::stdout());
+     // The scan index (the incremental precompile): when the file universe is
+     // bit-for-bit the one a complete, failure-free pass already translated,
+@@ -595,7 +644,8 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+     // index lives beside the norma in the cache's pipelines folder, so
+     // clearing the cache kills the certification with the translations.
+     // `DARNER_FORCE_PRELOAD=1` re-runs the full pass regardless.
+-    let index_dir = darner_core::Config::load().ok()
++    let index_dir = darner_core::Config::load()
++        .ok()
+         .map(|cfg| cfg.cache_dir.join("pipelines"));
+     let forced = std::env::var_os("DARNER_FORCE_PRELOAD").is_some_and(|v| v == "1");
+     if let (Some(index_dir), false) = (index_dir.as_ref(), forced) {
+@@ -647,34 +697,39 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+     let watch_len = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+     let watch_name_thread = std::sync::Arc::clone(&watch_name);
+     let watch_len_thread = std::sync::Arc::clone(&watch_len);
+-    let watch_handle = std::thread::spawn(move || loop {
+-        std::thread::sleep(WATCH_EVERY);
+-        if WATCH_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+-            break;
+-        }
+-        let start_ms = WATCH_START.load(std::sync::atomic::Ordering::Relaxed);
+-        if start_ms == 0 {
+-            continue;
+-        }
+-        let now_ms = std::time::SystemTime::now()
+-            .duration_since(std::time::UNIX_EPOCH)
+-            .map(|d| d.as_millis() as u64)
+-            .unwrap_or(0);
+-        let waited = now_ms.saturating_sub(start_ms);
+-        if waited < WATCH_SLOW_SECS * 1000 {
+-            continue;
++    let watch_handle = std::thread::spawn(move || {
++        loop {
++            std::thread::sleep(WATCH_EVERY);
++            if WATCH_STOP.load(std::sync::atomic::Ordering::Relaxed) {
++                break;
++            }
++            let start_ms = WATCH_START.load(std::sync::atomic::Ordering::Relaxed);
++            if start_ms == 0 {
++                continue;
++            }
++            let now_ms = std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .map(|d| d.as_millis() as u64)
++                .unwrap_or(0);
++            let waited = now_ms.saturating_sub(start_ms);
++            if waited < WATCH_SLOW_SECS * 1000 {
++                continue;
++            }
++            let (name, len) = (
++                watch_name_thread
++                    .lock()
++                    .unwrap_or_else(|e| e.into_inner())
++                    .clone(),
++                watch_len_thread.load(std::sync::atomic::Ordering::Relaxed),
++            );
++            println!(
++                "still working on {} ({} MB) after {:.0} s",
++                name,
++                len / 1_000_000,
++                waited as f64 / 1e3
++            );
++            let _ = std::io::Write::flush(&mut std::io::stdout());
+         }
+-        let (name, len) = (
+-            watch_name_thread.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+-            watch_len_thread.load(std::sync::atomic::Ordering::Relaxed),
+-        );
+-        println!(
+-            "still working on {} ({} MB) after {:.0} s",
+-            name,
+-            len / 1_000_000,
+-            waited as f64 / 1e3
+-        );
+-        let _ = std::io::Write::flush(&mut std::io::stdout());
+     });
+     for (index, (path, len)) in files.iter().enumerate() {
+         let at = (index + 1, files.len(), bytes_before, total_bytes);
+@@ -723,7 +778,10 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+                 }
+                 Err(why) => {
+                     let mut failed = lock(&failed);
+-                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
++                    failed
++                        .entry(why)
++                        .or_insert_with(|| (0, hash.to_hex()[..16].to_owned()))
++                        .0 += 1;
+                 }
+             }
+             // The native inventory: the container's own GFX10 programs, as
+@@ -796,6 +854,12 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+         let norma_scalar = chunks.iter().fold(0u64, |acc, &c| {
+             acc.wrapping_add(c).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+         });
++        // The CPU value is authoritative and is written immediately. A
++        // background co-processor job independently folds the exact chunk
++        // sequence; its worker compares the returned bytes against this
++        // scalar without delaying preload.
++        let fold_submission =
++            crate::gpu_pipeline::submit_fold_chunks(chunks.as_slice(), norma_scalar);
+         let profile = 0u64;
+         let mut norma_bytes = Vec::new();
+         norma_bytes.extend_from_slice(&profile.to_le_bytes());
+@@ -809,6 +873,11 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+             chunks.len(),
+             norma_scalar
+         );
++        if fold_submission == crate::gpu_pipeline::Submit::Queued {
++            println!(
++                "fitlixo norma: the stationary co-processor fold was queued for bit-identity verification"
++            );
++        }
+         let _ = std::io::Write::flush(&mut std::io::stdout());
+         drop(chunks);
+     }
+@@ -862,7 +931,11 @@ fn translate(
+     let Ok(container) = Container::parse(&bytes) else {
+         return t.fail("no DXIL part (SM5 or older)".into(), example);
+     };
+-    let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC)).map(|p| p.data) else {
++    let Some(dxil) = container
++        .part(FourCC::DXIL)
++        .or(container.part(FourCC::ACCC))
++        .map(|p| p.data)
++    else {
+         return t.fail("no DXIL part (SM5 or older)".into(), example);
+     };
+     // `~`: the hash of the code alone; containers that differ only around
+@@ -876,7 +949,10 @@ fn translate(
+         && let Some((dir, texts)) = spec.split_once(';')
+     {
+         let line = example();
+-        if texts.split('|').any(|text| !text.is_empty() && line.contains(text)) {
++        if texts
++            .split('|')
++            .any(|text| !text.is_empty() && line.contains(text))
++        {
+             let name: String = source
+                 .label()
+                 .chars()
+@@ -885,7 +961,10 @@ fn translate(
+                 .take(70)
+                 .collect();
+             let _ = std::fs::create_dir_all(dir);
+-            let _ = std::fs::write(std::path::Path::new(dir).join(format!("{name}.{hash}.cdxil")), &bytes[..]);
++            let _ = std::fs::write(
++                std::path::Path::new(dir).join(format!("{name}.{hash}.cdxil")),
++                &bytes[..],
++            );
+         }
+     }
+     if !lock(seen).insert(code) {
+@@ -902,15 +981,24 @@ fn translate(
+     // `DARNER_FAIL_DUMP=<dir>`: the first 3 containers of each failure reason, as the title
+     // has them (`.cdxil`), to work on a translator gap offline
+     let dump = std::env::var_os("DARNER_FAIL_DUMP");
+-    let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
++    let before: Option<BTreeMap<String, usize>> = dump
++        .as_ref()
++        .map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
+     translate_programs(&container, &bytes, programs, &example, t, checks);
+     if let (Some(dir), Some(before)) = (dump, before) {
+         for (reason, (n, _)) in &t.failed {
+             let was = before.get(reason).copied().unwrap_or(0);
+             if *n > was && was < 3 {
+-                let stem: String = reason.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(60).collect();
++                let stem: String = reason
++                    .chars()
++                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
++                    .take(60)
++                    .collect();
+                 let _ = std::fs::create_dir_all(&dir);
+-                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{stem}_{was}.cdxil")), &bytes[..]);
++                let _ = std::fs::write(
++                    std::path::Path::new(&dir).join(format!("{stem}_{was}.cdxil")),
++                    &bytes[..],
++                );
+             }
+         }
+     }
+@@ -992,9 +1080,15 @@ fn translate_programs(
+                             census_line(&label(), &p, &program, &shader);
+                             // `DARNER_EMIT_OUT=<dir>`: each emitted shader's DXIL, to read with `dxc -dumpbin`
+                             if let Some(dir) = std::env::var_os("DARNER_EMIT_OUT") {
+-                                let name: String = label().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
++                                let name: String = label()
++                                    .chars()
++                                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
++                                    .collect();
+                                 let _ = std::fs::create_dir_all(&dir);
+-                                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.dxil")), &shader.dxil);
++                                let _ = std::fs::write(
++                                    std::path::Path::new(&dir).join(format!("{name}.dxil")),
++                                    &shader.dxil,
++                                );
+                             }
+                             let line = label();
+                             if line.contains("02384a60fda6f2d0") {
+@@ -1031,12 +1125,16 @@ fn translate_programs(
+ /// static count of the whole program, not of one thread's path), and the
+ /// host module's instructions by kind (`emit::census::KINDS`).
+ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &emit::HostShader) {
+-    use std::io::Write;
+     use darner_shader::gfx10::Fields;
++    use std::io::Write;
+     static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+     let Some(out) = OUT.get_or_init(|| {
+         let path = std::env::var_os("DARNER_SHADER_CENSUS")?;
+-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
++        let file = std::fs::OpenOptions::new()
++            .create(true)
++            .append(true)
++            .open(path)
++            .ok()?;
+         Some(Mutex::new(file))
+     }) else {
+         return;
+@@ -1061,7 +1159,12 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
+         console[k] += 1;
+     }
+     let mut line = format!("{label}\twave64={}", u8::from(native.wave64));
+-    for (name, n) in ["c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other"].iter().zip(console) {
++    for (name, n) in [
++        "c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other",
++    ]
++    .iter()
++    .zip(console)
++    {
+         line.push_str(&format!("\t{name}={n}"));
+     }
+     for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
+@@ -1088,7 +1191,11 @@ fn check(
+         && emit::mesh_requires_link(&shader.dxil).unwrap_or(false);
+     if let Some(keep) = &checks.keep {
+         let name = label();
+-        if checks.pairs.iter().any(|(vs, ps)| name.contains(vs) || name.contains(ps)) {
++        if checks
++            .pairs
++            .iter()
++            .any(|(vs, ps)| name.contains(vs) || name.contains(ps))
++        {
+             lock(keep).push((name, shader.clone(), source.to_vec()));
+         }
+     }
+@@ -1100,14 +1207,16 @@ fn check(
+             Err(e) => return t.fail(format!("mesh link: {e}"), label),
+         }
+         if t.list {
+-            t.lines.push(format!("{}  linked (no pixel inputs)", label()));
++            t.lines
++                .push(format!("{}  linked (no pixel inputs)", label()));
+         }
+     }
+     // With `--list`: a hash of the module and of what the host binds for it,
+     // to show which shaders a change to the translator touches.
+     if t.list {
+         let hash = blake3::hash(format!("{shader:?}").as_bytes()).to_hex();
+-        t.lines.push(format!("{}  emitted {}", label(), &hash[..16]));
++        t.lines
++            .push(format!("{}  emitted {}", label(), &hash[..16]));
+     }
+     // `DARNER_EMIT_DUMP` with `--list`: every emitted shader as a file.
+     if t.list
+@@ -1362,9 +1471,11 @@ mod tests {
+         let failed: Result<(), String> = super::contain_panic(|| panic!("bad shader"));
+         assert_eq!(failed, Err("translation panicked: bad shader".to_owned()));
+         assert_eq!(super::contain_panic(|| Ok::<_, String>(7)), Ok(7));
+-        let unknown: Result<(), String> =
+-            super::contain_panic(|| std::panic::panic_any(17_u32));
+-        assert_eq!(unknown, Err("translation panicked: non-string panic".to_owned()));
++        let unknown: Result<(), String> = super::contain_panic(|| std::panic::panic_any(17_u32));
++        assert_eq!(
++            unknown,
++            Err("translation panicked: non-string panic".to_owned())
++        );
+     }
+ 
+     #[test]

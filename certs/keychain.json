@@ -28,6 +28,25 @@
       "nonce_hex": "564f27b7e225b4dea2210741",
       "wrapped_kek_hex": "8b964ecf306d47fc7a83c8f7bbf0e4cbc1fcfe5cb686680a73ec152414c6ab07f1c777706f50de462908b167f43efb2e",
       "link_sha256": "765f34c44ff8edffa47ea9bc5e34cb1af2c5b3f7777e7feb28db6387e8b4cf00"
+    },
+    {
+      "epoch": 4,
+      "release_tag": "local-20261204-225425",
+      "created_utc": "2026-12-05T01:54:25.610766700+00:00",
+      "prev_link_sha256": "765f34c44ff8edffa47ea9bc5e34cb1af2c5b3f7777e7feb28db6387e8b4cf00",
+      "nonce_hex": "55aaecaa4bb85301ef104268",
+      "wrapped_kek_hex": "75cabc3288ee8c56bda9332a52a6fb30441bfed46e438fa78239adc53a7622bf32bdf94698874cd1d255b55b0eec6291",
+      "link_sha256": "f3eceafdcb57442659e7bbd00ada338845a8e71ab62dfa30749d6d158fdfd497"
+    },
+    {
+      "epoch": 5,
+      "release_tag": "local-dev-20261205-032351",
+      "created_utc": "2026-12-05T06:23:51.550130700+00:00",
+      "prev_link_sha256": "f3eceafdcb57442659e7bbd00ada338845a8e71ab62dfa30749d6d158fdfd497",
+      "nonce_hex": "b9e1d396317e04b1427c74d6",
+      "wrapped_kek_hex": "3a3c20c47e4d4edb2e714ba0bab4b8f6155431c882d1febf69c90a8b657f80b13c879c0d57e639508b6025600c4014ee",
+      "link_sha256": "04cca29f134f51c856ea9ed56edb5f2ad4723edc1e1443ccd4615874925675d5"
     }
-  ]
+  ],
+  "channel": "dev"
 }

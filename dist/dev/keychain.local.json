@@ -1,0 +1,52 @@
+{
+  "format": "FITLIXO_BOOT_KEYCHAIN_V1",
+  "issuer": "fitlixo",
+  "epochs": [
+    {
+      "epoch": 1,
+      "release_tag": "local-20261203-125446",
+      "created_utc": "2026-12-03T15:54:46.413379600+00:00",
+      "prev_link_sha256": "768285d4bbe860552cdd3cefb51f81f54f7512e3e8b3713646ffb409d3e4eb2f",
+      "nonce_hex": "9d1ad04b4d0752bf7c9dba60",
+      "wrapped_kek_hex": "5f6799cf6b79b151a326e63e3b85ed94bb458be8a12f920840748d6454f90b412e62b9ef1897cea6a917ddebc3b3075b",
+      "link_sha256": "9a48ee90df54e777a131a874852f6d4f33a3ea8b0e3495956277dc1479c016c5"
+    },
+    {
+      "epoch": 2,
+      "release_tag": "local-20261203-131606",
+      "created_utc": "2026-12-03T16:16:06.247378600+00:00",
+      "prev_link_sha256": "9a48ee90df54e777a131a874852f6d4f33a3ea8b0e3495956277dc1479c016c5",
+      "nonce_hex": "c4adc2be980787f9f8eec19f",
+      "wrapped_kek_hex": "95b91666b4c1a0bf2c06ee93d40bd0c6095ee15c69f51aa95be5de6710298c8a32447168072e61257880c36d9a093338",
+      "link_sha256": "9072b009d9506c32b7510c93decb39d8d71fd4e51df49b479dc9cd6f01b76c0f"
+    },
+    {
+      "epoch": 3,
+      "release_tag": "local-20261203-135542",
+      "created_utc": "2026-12-03T16:55:42.950393+00:00",
+      "prev_link_sha256": "9072b009d9506c32b7510c93decb39d8d71fd4e51df49b479dc9cd6f01b76c0f",
+      "nonce_hex": "564f27b7e225b4dea2210741",
+      "wrapped_kek_hex": "8b964ecf306d47fc7a83c8f7bbf0e4cbc1fcfe5cb686680a73ec152414c6ab07f1c777706f50de462908b167f43efb2e",
+      "link_sha256": "765f34c44ff8edffa47ea9bc5e34cb1af2c5b3f7777e7feb28db6387e8b4cf00"
+    },
+    {
+      "epoch": 4,
+      "release_tag": "local-20261204-225425",
+      "created_utc": "2026-12-05T01:54:25.610766700+00:00",
+      "prev_link_sha256": "765f34c44ff8edffa47ea9bc5e34cb1af2c5b3f7777e7feb28db6387e8b4cf00",
+      "nonce_hex": "55aaecaa4bb85301ef104268",
+      "wrapped_kek_hex": "75cabc3288ee8c56bda9332a52a6fb30441bfed46e438fa78239adc53a7622bf32bdf94698874cd1d255b55b0eec6291",
+      "link_sha256": "f3eceafdcb57442659e7bbd00ada338845a8e71ab62dfa30749d6d158fdfd497"
+    },
+    {
+      "epoch": 5,
+      "release_tag": "local-dev-20261205-032351",
+      "created_utc": "2026-12-05T06:23:51.550130700+00:00",
+      "prev_link_sha256": "f3eceafdcb57442659e7bbd00ada338845a8e71ab62dfa30749d6d158fdfd497",
+      "nonce_hex": "b9e1d396317e04b1427c74d6",
+      "wrapped_kek_hex": "3a3c20c47e4d4edb2e714ba0bab4b8f6155431c882d1febf69c90a8b657f80b13c879c0d57e639508b6025600c4014ee",
+      "link_sha256": "04cca29f134f51c856ea9ed56edb5f2ad4723edc1e1443ccd4615874925675d5"
+    }
+  ],
+  "channel": "dev"
+}

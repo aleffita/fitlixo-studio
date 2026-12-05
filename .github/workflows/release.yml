@@ -21,6 +21,8 @@ jobs:
           cargo test --workspace
       - name: Build Release Binary
         run: cargo build --release -p fitlixo-studio
+        env:
+          FITLIXO_ENV: prod
       - name: Rotate Boot Keychain & Build Patched Runtime Artifact
         shell: pwsh
         run: |
@@ -31,8 +33,13 @@ jobs:
           if (Test-Path $work) { Remove-Item -Recurse -Force $work }
           .\target\release\fitlixo-studio.exe --extract-blob assets\darner_source.flx $work
           git -C $work init -q
+          # Commit the base so `git apply --3way` has real preimage blobs:
+          # a context drift then CONFLICTS loudly instead of silently skipping.
+          git -C $work add -A
+          git -C $work -c user.name=fitlixo -c user.email=ci@fitlixo.local commit -q -m "blob base (patch chain preimage)"
           Get-ChildItem patches -Filter *.patch | Sort-Object Name | ForEach-Object {
-            git -C $work apply --index $_.FullName
+            git -C $work apply --ignore-whitespace --index $_.FullName
+            if ($LASTEXITCODE -ne 0) { Write-Error "patch failed to apply: $($_.Name)" }
           }
           cargo build --manifest-path (Join-Path $work "Cargo.toml") --release -p darner
           New-Item -Path dist -ItemType Directory -Force | Out-Null

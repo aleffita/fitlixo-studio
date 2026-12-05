@@ -11,16 +11,19 @@
 //!    (the work is recomputable on the CPU) and `try_take` returns `None` (the
 //!    hot path falls back to its own value). The frame deadline is never missed
 //!    because of the second GPU.
-//! 3. Nothing here dereferences a GPU pointer or reads device memory: the ring
-//!    carries **identifiers and counters**, never payloads. The worker owns the
-//!    device; the hot path owns the CPU value.
+//! 3. Nothing here dereferences a GPU pointer or reads device memory. Input
+//!    bytes are copied into fixed host-owned slots; the worker owns each slot
+//!    until it returns it. The caller keeps its CPU value for fallback.
 //!
 //! This is the xmem lesson made local: the co-processor is a *fault-driven
 //! servant*, not a participant in the frame. A result that is not ready is a
 //! miss, not a stall.
 
 use std::collections::BTreeMap;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crossbeam_queue::ArrayQueue;
 
 /// The kinds of work the co-processor can take off the hot path. Each is a
 /// pure identifier + parameters — no pointers, no device memory.
@@ -30,9 +33,15 @@ pub enum CoprocKind {
     Detile,
     /// Generate mip level `n` from level `n-1` (the LOD pyramid).
     MipGen,
-    /// Fold one container fingerprint into the shader norma.
-    FoldHash,
-    /// BC1..BC7 BCPack block → linear RGBA.
+    /// Runtime's wrapping-u64 chunk fold (distinct from the P61 launcher norma).
+    WrappingFold64,
+    /// Launcher Engram fingerprint batch: packed records in, one `(h1, h2)`
+    /// pair per record out. The vault scanner's file hashing, off the CPU.
+    EngramBatch,
+    /// The launcher P61 shader norma: a `u64` chunk array in, the
+    /// `fold_shaders` scalar out (the Mersenne `2^61 - 1` field).
+    P61Fold,
+    /// BCPack stream → unpacked BC1..BC7 block-compressed bytes.
     BcpackDecode,
     /// Build/refit a tetra-cage BVH top level.
     BvhBuild,
@@ -92,84 +101,195 @@ pub enum SubmitOutcome {
     Dropped,
 }
 
-/// A non-blocking SPSC ring between the hot path and the co-processor worker.
-///
-/// The hot path holds the sender; the worker holds the receiver. `submit`
-/// never blocks (`try_send`), `try_take` never blocks (`try_recv`). There is
-/// no path through this type that waits on the device, the link, or a lock.
-pub struct CoprocessorRing {
-    to_worker: Option<SyncSender<CoprocWork>>,
-    from_worker: Option<Receiver<CoprocOutcome>>,
+/// Largest input/output owned by one stationary slot.
+pub const WORK_BUFFER_BYTES: usize = 16 << 20;
+
+/// The default in-flight depth. Each slot owns fixed input storage allocated
+/// once; no source copy allocates in the hot path.
+pub const RING_DEPTH: usize = 8;
+
+pub(crate) struct PayloadJob {
+    pub work: CoprocWork,
+    pub input: Box<[u8]>,
+    pub output: Box<[u8]>,
+    pub len: usize,
+    pub reserved_bytes: u64,
 }
 
-/// The default in-flight depth. A frame submits a handful of items; the ring
-/// is deep enough that `Dropped` is rare in steady state and shallow enough
-/// that the worker cannot fall a whole frame behind without the hot path
-/// noticing (and falling back).
-pub const RING_DEPTH: usize = 4096;
+/// A result owns its stationary output buffer until the consumer drops it;
+/// dropping returns the same buffer to the fixed pool.
+pub struct CoprocResult {
+    pub outcome: CoprocOutcome,
+    buffer: Option<Box<[u8]>>,
+    len: usize,
+    free: Arc<ArrayQueue<Box<[u8]>>>,
+}
+
+impl CoprocResult {
+    pub fn bytes(&self) -> &[u8] {
+        match self.buffer.as_deref() {
+            Some(buffer) => &buffer[..self.len],
+            None => &[],
+        }
+    }
+}
+
+impl Drop for CoprocResult {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            let _ = self.free.push(buffer);
+        }
+    }
+}
+
+/// A bounded lock-free MPMC transport with a preallocated byte-buffer pool.
+/// The hot path copies into an owned slot and returns immediately; the worker
+/// returns that same slot after backend execution.
+#[derive(Clone)]
+pub struct CoprocessorRing {
+    free: Option<Arc<ArrayQueue<Box<[u8]>>>>,
+    output_free: Option<Arc<ArrayQueue<Box<[u8]>>>>,
+    to_worker: Option<Arc<ArrayQueue<PayloadJob>>>,
+    from_worker: Option<Arc<ArrayQueue<CoprocResult>>>,
+    capacity_bytes: u64,
+    committed_bytes: Arc<AtomicU64>,
+}
 
 impl CoprocessorRing {
-    /// A ring connected to a worker through the given channels. `None` for
-    /// either side disables the co-processor: every submission is `Unavailable`
-    /// and every take is `None` — the hot path runs alone, unchanged.
-    pub fn new(
-        to_worker: Option<SyncSender<CoprocWork>>,
-        from_worker: Option<Receiver<CoprocOutcome>>,
-    ) -> Self {
+    pub fn new(depth: usize, capacity_bytes: u64) -> Self {
+        let depth = depth.clamp(1, RING_DEPTH);
+        let free = Arc::new(ArrayQueue::new(depth));
+        let output_free = Arc::new(ArrayQueue::new(depth));
+        for _ in 0..depth {
+            let buffer = vec![0; WORK_BUFFER_BYTES].into_boxed_slice();
+            assert!(free.push(buffer).is_ok());
+            let output = vec![0; WORK_BUFFER_BYTES].into_boxed_slice();
+            assert!(output_free.push(output).is_ok());
+        }
         Self {
-            to_worker,
-            from_worker,
+            free: Some(free),
+            output_free: Some(output_free),
+            to_worker: Some(Arc::new(ArrayQueue::new(depth))),
+            from_worker: Some(Arc::new(ArrayQueue::new(depth))),
+            capacity_bytes,
+            committed_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    /// The disabled ring: no co-processor, no env vars, no branch in the hot
-    /// path beyond one `Option` check.
     pub fn disabled() -> Self {
         Self {
+            free: None,
+            output_free: None,
             to_worker: None,
             from_worker: None,
+            capacity_bytes: 0,
+            committed_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    /// Whether a co-processor is attached.
     pub fn is_enabled(&self) -> bool {
         self.to_worker.is_some()
     }
 
-    /// Offer work to the co-processor. **Never blocks.** Returns at once,
-    /// whether the work was taken, dropped, or there is no co-processor.
-    pub fn submit(&self, work: CoprocWork) -> SubmitOutcome {
-        let Some(tx) = &self.to_worker else {
+    /// Offer metadata and bytes. The payload is copied into an existing slot;
+    /// oversize, pool exhaustion and a full ring all return without waiting.
+    pub fn submit(&self, work: CoprocWork, source: &[u8]) -> SubmitOutcome {
+        let (Some(free), Some(output_free), Some(queue)) =
+            (&self.free, &self.output_free, &self.to_worker)
+        else {
             return SubmitOutcome::Unavailable;
         };
-        match tx.try_send(work) {
+        if source.len() > WORK_BUFFER_BYTES {
+            return SubmitOutcome::Dropped;
+        }
+        let reserved_bytes = work.bytes;
+        let mut committed = self.committed_bytes.load(Ordering::Relaxed);
+        loop {
+            if committed.saturating_add(reserved_bytes) > self.capacity_bytes {
+                return SubmitOutcome::Dropped;
+            }
+            match self.committed_bytes.compare_exchange_weak(
+                committed,
+                committed.saturating_add(reserved_bytes),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => committed = actual,
+            }
+        }
+        let Some(mut buffer) = free.pop() else {
+            self.release_budget(reserved_bytes);
+            return SubmitOutcome::Dropped;
+        };
+        let Some(output) = output_free.pop() else {
+            let _ = free.push(buffer);
+            self.release_budget(reserved_bytes);
+            return SubmitOutcome::Dropped;
+        };
+        buffer[..source.len()].copy_from_slice(source);
+        let job = PayloadJob {
+            work,
+            input: buffer,
+            output,
+            len: source.len(),
+            reserved_bytes,
+        };
+        match queue.push(job) {
             Ok(()) => SubmitOutcome::Queued,
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+            Err(job) => {
+                self.release_budget(job.reserved_bytes);
+                let _ = free.push(job.input);
+                let _ = output_free.push(job.output);
                 SubmitOutcome::Dropped
             }
         }
     }
 
-    /// Take every finished result. **Never blocks.** Typically called once per
-    /// frame; an empty return is normal and means the hot path uses its own
-    /// values.
-    pub fn try_take(&self) -> Vec<CoprocOutcome> {
-        let Some(rx) = &self.from_worker else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        while let Ok(o) = rx.try_recv() {
-            out.push(o);
-        }
-        out
+    pub(crate) fn try_take_work(&self) -> Option<PayloadJob> {
+        self.to_worker.as_ref()?.pop()
     }
 
-    /// The number of results waiting, if the co-processor reports it cheaply.
-    /// Non-blocking; `0` when disabled.
+    pub(crate) fn recycle_input(&self, buffer: Box<[u8]>) {
+        if let Some(free) = &self.free {
+            let _ = free.push(buffer);
+        }
+    }
+
+    pub(crate) fn recycle_output(&self, buffer: Box<[u8]>) {
+        if let Some(free) = &self.output_free {
+            let _ = free.push(buffer);
+        }
+    }
+
+    pub(crate) fn release_budget(&self, bytes: u64) {
+        self.committed_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    pub fn committed_bytes(&self) -> u64 {
+        self.committed_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn publish(&self, outcome: CoprocOutcome, buffer: Box<[u8]>, len: usize) {
+        if let (Some(results), Some(free)) = (&self.from_worker, &self.output_free) {
+            let result = CoprocResult {
+                outcome,
+                buffer: Some(buffer),
+                len,
+                free: Arc::clone(free),
+            };
+            let _ = results.push(result);
+        } else {
+            drop(buffer);
+        }
+    }
+
+    pub fn try_take(&self) -> Option<CoprocResult> {
+        self.from_worker.as_ref()?.pop()
+    }
+
     pub fn ready_len_hint(&self) -> usize {
-        self.from_worker
-            .as_ref()
-            .map_or(0, |rx| rx.try_recv().map(|_| 1).unwrap_or(0))
+        self.from_worker.as_ref().map_or(0, |queue| queue.len())
     }
 }
 
@@ -241,11 +361,13 @@ pub struct CoprocDevice {
     pub is_primary: bool,
 }
 
-const ALL_KINDS: [CoprocKind; 5] = [
+const ALL_KINDS: [CoprocKind; 7] = [
     CoprocKind::BcpackDecode,
     CoprocKind::Detile,
     CoprocKind::MipGen,
-    CoprocKind::FoldHash,
+    CoprocKind::WrappingFold64,
+    CoprocKind::EngramBatch,
+    CoprocKind::P61Fold,
     CoprocKind::BvhBuild,
 ];
 
@@ -285,24 +407,21 @@ impl CoprocPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::sync_channel;
 
     #[test]
     fn a_full_ring_drops_but_never_blocks_the_hot_path() {
-        let (tx, _rx) = sync_channel::<CoprocWork>(2);
-        let (_, out_rx) = sync_channel::<CoprocOutcome>(1);
-        let ring = CoprocessorRing::new(Some(tx), Some(out_rx));
+        let ring = CoprocessorRing::new(2, 100);
         assert_eq!(
-            ring.submit(CoprocWork::new(CoprocKind::Detile, 1, 10, 0)),
+            ring.submit(CoprocWork::new(CoprocKind::Detile, 1, 10, 0), &[1]),
             SubmitOutcome::Queued
         );
         assert_eq!(
-            ring.submit(CoprocWork::new(CoprocKind::Detile, 2, 10, 0)),
+            ring.submit(CoprocWork::new(CoprocKind::Detile, 2, 10, 0), &[2]),
             SubmitOutcome::Queued
         );
         // The third never waits: it is dropped, and the caller proceeds.
         assert_eq!(
-            ring.submit(CoprocWork::new(CoprocKind::Detile, 3, 10, 0)),
+            ring.submit(CoprocWork::new(CoprocKind::Detile, 3, 10, 0), &[3]),
             SubmitOutcome::Dropped
         );
     }
@@ -312,39 +431,37 @@ mod tests {
         let ring = CoprocessorRing::disabled();
         assert!(!ring.is_enabled());
         assert_eq!(
-            ring.submit(CoprocWork::new(CoprocKind::MipGen, 1, 1, 0)),
+            ring.submit(CoprocWork::new(CoprocKind::MipGen, 1, 1, 0), &[1]),
             SubmitOutcome::Unavailable
         );
-        assert!(ring.try_take().is_empty());
+        assert!(ring.try_take().is_none());
     }
 
     #[test]
     fn results_are_taken_in_one_non_blocking_drain() {
-        let (tx, _rx) = sync_channel::<CoprocWork>(4);
-        let (out_tx, out_rx) = sync_channel::<CoprocOutcome>(4);
-        let ring = CoprocessorRing::new(Some(tx), Some(out_rx));
-        out_tx
-            .send(CoprocOutcome {
+        let ring = CoprocessorRing::new(4, 100);
+        assert_eq!(
+            ring.submit(CoprocWork::new(CoprocKind::Detile, 7, 8, 0), &[]),
+            SubmitOutcome::Queued
+        );
+        let job = ring.try_take_work().expect("work slot");
+        ring.publish(
+            CoprocOutcome {
                 kind: CoprocKind::Detile,
                 key: 7,
                 produced_hash: 0xabc,
                 device_id: 1,
-            })
-            .unwrap();
-        out_tx
-            .send(CoprocOutcome {
-                kind: CoprocKind::FoldHash,
-                key: 9,
-                produced_hash: 0xdef,
-                device_id: 1,
-            })
-            .unwrap();
-        let got = ring.try_take();
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0].key, 7);
-        assert_eq!(got[1].produced_hash, 0xdef);
-        // A second drain finds nothing and does not wait.
-        assert!(ring.try_take().is_empty());
+            },
+            job.output,
+            8,
+        );
+        ring.recycle_input(job.input);
+        ring.release_budget(job.reserved_bytes);
+        let got = ring.try_take().expect("result");
+        assert_eq!(got.outcome.key, 7);
+        assert_eq!(got.bytes().len(), 8);
+        // The ring is empty and does not wait.
+        assert!(ring.try_take().is_none());
     }
 
     #[test]

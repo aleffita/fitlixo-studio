@@ -67,12 +67,19 @@ fn sha_to_scalar(data: &[u8]) -> u64 {
     (fp.h1 ^ fp.h2) & P61
 }
 
+/// The two Pedersen fold bases, from the fixed labels.
+pub fn fold_bases() -> (u64, u64) {
+    (
+        sha_to_scalar(b"fitlixo.shader.fold.a.v1"),
+        sha_to_scalar(b"fitlixo.shader.fold.b.v1"),
+    )
+}
+
 /// The FOLD of all shader chunks: the Pedersen homomorphism
 /// (C = r·A + v·B with r = H(chunk)) — the coverage doubles per level,
 /// the footprint constant. ONE scalar commits the WHOLE shader corpus.
 pub fn fold_shaders(chunks: &[u64]) -> u64 {
-    let base_a = sha_to_scalar(b"fitlixo.shader.fold.a.v1");
-    let base_b = sha_to_scalar(b"fitlixo.shader.fold.b.v1");
+    let (base_a, base_b) = fold_bases();
     let mut acc = 0u64;
     for chunk in chunks {
         let r = sha_to_scalar(&chunk.to_le_bytes());

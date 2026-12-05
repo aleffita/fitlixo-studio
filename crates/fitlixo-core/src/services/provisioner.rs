@@ -90,26 +90,46 @@ pub fn runtime_temp_dir(lock: &FitLixoLockfile) -> PathBuf {
     lock.runtime_root().join("tmp")
 }
 
-/// The dev-privileged build's marker (the local-release script stamps it;
-/// CI builds have none) and the local bundle's paths, from the lockfile.
-pub fn local_bundle_paths(lock: &FitLixoLockfile) -> (PathBuf, PathBuf, PathBuf, bool) {
+/// The dev/staging bundle's paths from the lockfile. The lane itself comes
+/// from [`local_bundle_channel`] (the keychain manifest's channel), not from
+/// a sidecar marker file.
+pub fn local_bundle_paths(lock: &FitLixoLockfile) -> (PathBuf, PathBuf, PathBuf) {
     let dist_dir = lock
         .build_cache_dir
         .parent()
         .unwrap_or(Path::new("."))
         .join("dist");
-    let marker = dist_dir.join("build-marker.json");
     (
         dist_dir.join("darner-patched.flx"),
         dist_dir.join("fitlixo-master.local.json"),
         dist_dir.join("keychain.local.json"),
-        marker.exists(),
     )
+}
+
+/// The dev/staging-privileged build's lane, derived from the bundled local
+/// keychain manifest itself (its `channel` field) — no sidecar marker file.
+/// `None`: no local bundle, missing certs, or a channel that is not a local
+/// lane (prod belongs to the CI release lane).
+pub fn local_bundle_channel(lock: &FitLixoLockfile) -> Option<crate::domain::encrypted_blob::EnvLane> {
+    let (bundle, master, keychain) = local_bundle_paths(lock);
+    if !bundle.exists() || !keychain.exists() || !master.exists() {
+        return None;
+    }
+    let manifest = crate::domain::encrypted_blob::KeyChainManifest::load_file(&keychain).ok()?;
+    match manifest.env_lane() {
+        Some(crate::domain::encrypted_blob::EnvLane::Dev) => {
+            Some(crate::domain::encrypted_blob::EnvLane::Dev)
+        }
+        Some(crate::domain::encrypted_blob::EnvLane::Staging) => {
+            Some(crate::domain::encrypted_blob::EnvLane::Staging)
+        }
+        _ => None,
+    }
 }
 
 /// Decrypt the bundled local runtime artifact and deploy it over the
 /// darner bin (`darner.exe`), returning the destination. `Ok(None)`: no
-/// privileged build / no bundle / certs missing (the caller falls back to
+/// local lane / no bundle / certs missing (the caller falls back to
 /// the remote or refuses with its own message). This is the deploy the
 /// wizard's step runs; the self-healing path reuses it when the deployed
 /// runtime predates the config contract.
@@ -118,10 +138,11 @@ pub fn deploy_local_bundle(
     use_local_artifact: bool,
     log: &mut dyn FnMut(String),
 ) -> Result<Option<PathBuf>, String> {
-    let (bundle, master, keychain, marker) = local_bundle_paths(lock);
-    if !marker || !use_local_artifact {
+    let lane = local_bundle_channel(lock);
+    if lane.is_none() || !use_local_artifact {
         return Ok(None);
     }
+    let (bundle, master, keychain) = local_bundle_paths(lock);
     if !bundle.exists() || !keychain.exists() || !master.exists() {
         log("[!] Local bundle or its certs are missing — nothing to deploy.".to_string());
         return Ok(None);
@@ -617,13 +638,12 @@ pub fn provision_full_stack(
     if build_from_source {
         provision_source_and_patches(lock, cancel, stage_total, log, on_progress)?;
     } else {
-        // The SELECTOR between Local and Remote is ONLY available when
-        // the build-marker.json exists (the dev-privileged local
-        // release from the build script). The CI/CD pipeline builds
-        // DON'T have this marker — the Remote is the only option and
-        // the selector doesn't appear in the wizard.
-        let (_, _, _, marker_there) = local_bundle_paths(lock);
-        let is_privileged_build = marker_there && use_local_artifact;
+        // The SELECTOR between Local and Remote is ONLY available when the
+        // bundled keychain manifest names a local lane (dev|staging: the
+        // local release stamps it). Prod chains are the CI lane — the
+        // Remote is the only option and the selector doesn't appear.
+        let lane_there = local_bundle_channel(lock).is_some();
+        let is_privileged_build = lane_there && use_local_artifact;
 
         let existing_exe = if is_privileged_build {
             // The dev-privileged build: the user selects local or remote

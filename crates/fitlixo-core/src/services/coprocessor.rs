@@ -16,12 +16,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::domain::coprocessor::{
-    CoprocOutcome, CoprocPlan, CoprocWork, CoprocessorRing, RING_DEPTH,
+    CoprocOutcome, CoprocPlan, CoprocResult, CoprocWork, CoprocessorRing, PayloadJob, RING_DEPTH,
 };
 use crate::ports::ComputeBackend;
 
@@ -58,24 +57,22 @@ impl Coprocessor {
             return None;
         }
         let device_id = backend.device_id();
-        // Both channels are bounded: `try_send`/`try_recv` never block. A full
-        // ring drops; a slow worker cannot push back on the hot path.
-        let (to_worker_tx, to_worker_rx) = mpsc::sync_channel::<CoprocWork>(depth.max(1));
-        let (from_worker_tx, from_worker_rx) = mpsc::sync_channel::<CoprocOutcome>(depth.max(1));
+        let ring = CoprocessorRing::new(depth, backend.capacity_bytes());
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(CoprocStats::default());
 
         let stop_w = Arc::clone(&stop);
         let stats_w = Arc::clone(&stats);
+        let worker_ring = ring.clone();
         let worker = std::thread::Builder::new()
             .name(format!("fitlixo-coproc-{device_id}"))
             .spawn(move || {
-                worker_loop(backend, to_worker_rx, from_worker_tx, stop_w, stats_w);
+                worker_loop(backend, worker_ring, stop_w, stats_w);
             })
             .ok()?;
 
         Some(Self {
-            ring: CoprocessorRing::new(Some(to_worker_tx), Some(from_worker_rx)),
+            ring,
             stop,
             worker: Some(worker),
             stats,
@@ -87,6 +84,30 @@ impl Coprocessor {
     /// its calls never block.
     pub fn ring(&self) -> &CoprocessorRing {
         &self.ring
+    }
+
+    /// Submit a bounded payload and account for its immediate disposition.
+    pub fn submit(
+        &self,
+        work: CoprocWork,
+        source: &[u8],
+    ) -> crate::domain::coprocessor::SubmitOutcome {
+        let outcome = self.ring.submit(work, source);
+        match outcome {
+            crate::domain::coprocessor::SubmitOutcome::Queued => {
+                self.stats.submitted.fetch_add(1, Ordering::Relaxed);
+            }
+            crate::domain::coprocessor::SubmitOutcome::Dropped => {
+                self.stats.dropped_full.fetch_add(1, Ordering::Relaxed);
+            }
+            crate::domain::coprocessor::SubmitOutcome::Unavailable => {}
+        }
+        outcome
+    }
+
+    /// Take one available witness without allocating a collection.
+    pub fn try_take(&self) -> Option<CoprocResult> {
+        self.ring.try_take()
     }
 
     /// The device the worker runs on.
@@ -102,8 +123,7 @@ impl Coprocessor {
     /// Ask the worker to stop and join it. Safe to call more than once.
     pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // Unblock a worker waiting on an empty channel by dropping our sender.
-        // (The worker also polls with a timeout, so this is belt and braces.)
+        // The worker polls the lock-free ring and observes the stop flag.
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -116,38 +136,50 @@ impl Drop for Coprocessor {
     }
 }
 
-/// The worker loop. **This is not the hot path**: it may block on `recv` and on
-/// the backend's own synchronisation. It drains work until stopped, running
-/// each item on the backend and forwarding the outcome.
+/// The worker loop. The bounded rings never lock; only this worker may block
+/// inside the device backend.
 fn worker_loop(
     backend: Box<dyn ComputeBackend>,
-    rx: mpsc::Receiver<CoprocWork>,
-    tx: mpsc::SyncSender<CoprocOutcome>,
+    ring: CoprocessorRing,
     stop: Arc<AtomicBool>,
     stats: Arc<CoprocStats>,
 ) {
-    // A short poll keeps shutdown responsive without ever blocking a producer.
-    const IDLE: Duration = Duration::from_millis(50);
+    const IDLE: Duration = Duration::from_micros(250);
     loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        match rx.recv_timeout(IDLE) {
-            Ok(work) => {
-                match backend.run(work) {
-                    Ok(outcome) => {
-                        stats.completed.fetch_add(1, Ordering::Relaxed);
-                        // If the hot path's result ring is full, the outcome is
-                        // dropped here — again, the hot path never blocks.
-                        let _ = tx.try_send(outcome);
-                    }
-                    Err(_) => {
-                        stats.failed.fetch_add(1, Ordering::Relaxed);
-                    }
+        if let Some(job) = ring.try_take_work() {
+            let PayloadJob {
+                work,
+                input,
+                mut output,
+                len,
+                reserved_bytes,
+            } = job;
+            let result_len = usize::try_from(work.bytes).unwrap_or(usize::MAX);
+            let result = if result_len <= output.len() {
+                output[..result_len].fill(0);
+                backend.run(work, &input[..len], &mut output[..result_len])
+            } else {
+                Err("work result exceeds the stationary output slot".to_owned())
+            };
+            ring.recycle_input(input);
+            ring.release_budget(reserved_bytes);
+            match result {
+                Ok(outcome) => {
+                    stats.completed.fetch_add(1, Ordering::Relaxed);
+                    // A full result ring drops the witness and recycles the
+                    // stationary output slot; producer latency is unaffected.
+                    ring.publish(outcome, output, result_len);
+                }
+                Err(_) => {
+                    stats.failed.fetch_add(1, Ordering::Relaxed);
+                    ring.recycle_output(output);
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+        } else {
+            std::thread::sleep(IDLE);
         }
     }
 }
@@ -174,8 +206,18 @@ mod tests {
         fn capacity_bytes(&self) -> u64 {
             1 << 30
         }
-        fn run(&self, work: CoprocWork) -> Result<CoprocOutcome, String> {
+        fn run(
+            &self,
+            work: CoprocWork,
+            source: &[u8],
+            output: &mut [u8],
+        ) -> Result<CoprocOutcome, String> {
             self.runs.fetch_add(1, Ordering::Relaxed);
+            assert!(!source.is_empty());
+            output.fill(0);
+            if output.len() >= 8 {
+                output[..8].copy_from_slice(&(work.key ^ work.param).to_le_bytes());
+            }
             Ok(CoprocOutcome {
                 kind: work.kind,
                 key: work.key,
@@ -209,22 +251,26 @@ mod tests {
         let mut co = Coprocessor::start(backend, &two_gpu_plan(), 64).expect("co-processor");
         assert_eq!(co.device_id(), 1);
         for k in 0..8u64 {
-            let outcome = co
-                .ring()
-                .submit(CoprocWork::new(CoprocKind::Detile, k, 4096, 7));
+            let outcome = co.submit(CoprocWork::new(CoprocKind::Detile, k, 8, 7), &[k as u8; 4]);
             assert_eq!(outcome, crate::domain::coprocessor::SubmitOutcome::Queued);
         }
         // Poll for results without a single blocking call on the hot path.
         let mut got = Vec::new();
         for _ in 0..200 {
-            got.extend(co.ring().try_take());
+            while let Some(outcome) = co.try_take() {
+                got.push(outcome);
+            }
             if got.len() == 8 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(got.len(), 8);
-        assert!(got.iter().all(|o| o.produced_hash == o.key ^ 7));
+        assert!(
+            got.iter()
+                .all(|o| o.outcome.produced_hash == o.outcome.key ^ 7)
+        );
+        assert!(got.iter().all(|o| o.bytes().len() == 8));
         assert!(co.stats().completed.load(Ordering::Relaxed) >= 8);
         co.shutdown();
     }

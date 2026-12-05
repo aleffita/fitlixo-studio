@@ -1,6 +1,6 @@
-﻿{
-    "keychain_epoch":  3,
-    "cert_variant":  "local",
-    "build_type":  "local_release",
-    "built_utc":  "2026-12-04T00:41:31.8709853Z"
+{
+  "built_utc": "2026-12-05T02:03:33.8873719Z",
+  "build_type": "local_release",
+  "keychain_epoch": 1,
+  "cert_variant": "local"
 }

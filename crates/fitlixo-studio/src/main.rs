@@ -512,16 +512,28 @@ fn main() {
         && let (Some(tag), Some(cert_p), Some(chain_p)) =
             (args.get(pos + 1), args.get(pos + 2), args.get(pos + 3))
     {
-        use fitlixo_core::domain::encrypted_blob::{KeyChainManifest, append_keychain_epoch};
+        use fitlixo_core::domain::encrypted_blob::{EnvLane, KeyChainManifest, append_keychain_epoch};
         let cert_json = std::fs::read_to_string(cert_p).expect("Failed reading master cert JSON");
         let chain_path = std::path::Path::new(chain_p);
         let mut chain = KeyChainManifest::load_file(chain_path).expect("Failed loading keychain");
+        // The release lane travels on the manifest (top-level, outside the
+        // hash-chained epoch links): the launcher derives the artifact's lane
+        // from this instead of a sidecar marker file.
+        if let Some(channel) = args.get(pos + 4) {
+            let lane = EnvLane::parse(channel)
+                .ok_or_else(|| format!("unknown channel '{channel}' (dev|staging|prod)"))
+                .expect("invalid --rotate-keychain channel");
+            chain.channel = Some(lane.as_str().to_string());
+        }
         let link = append_keychain_epoch(&mut chain, tag, &cert_json)
             .expect("Failed appending rotated keychain epoch");
         chain.save_file(chain_path).expect("Failed saving keychain");
         println!(
-            "Rotated keychain to epoch {} for release {} (link {})",
-            link.epoch, link.release_tag, link.link_sha256
+            "Rotated keychain to epoch {} for release {} (link {}, channel {})",
+            link.epoch,
+            link.release_tag,
+            link.link_sha256,
+            chain.env_lane().map_or("unset", |l| l.as_str())
         );
         return;
     }

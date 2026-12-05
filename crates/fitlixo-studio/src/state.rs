@@ -7,14 +7,19 @@ use std::time::Instant;
 
 use fitlixo_core::adapters::OsCommandExecutor;
 use fitlixo_core::domain::bindings::KeyBindings;
+use fitlixo_core::domain::coprocessor::CoprocDevice;
 use fitlixo_core::domain::f1_settings::{F1Preset, F1Settings};
 use fitlixo_core::domain::lockfile::{
     FitLixoLockfile, RuntimeBackend, default_darner_repo, default_xmem_repo,
 };
 use fitlixo_core::domain::math_accel::PrepManifest;
 use fitlixo_core::domain::string_vault::{sid, sv};
+use fitlixo_core::ports::NormAccelerator;
 use fitlixo_core::services::darner_service::{self, DarnerSdkStatus};
 use fitlixo_core::services::package_validator::{PackageValidation, validate_package_dir};
+use fitlixo_core::services::precompile_pipeline::{
+    self, HardwareCaps, PipelinePlan, ToolsetStatus,
+};
 use fitlixo_core::services::provisioner::{
     self, DependencyStatus, ProvisionProgressUpdate, inspect_dependencies, resolve_darner_home,
 };
@@ -25,6 +30,7 @@ use fitlixo_core::services::shader_recompiler::{
 };
 use fitlixo_core::services::updater_service::{self, UpdateCheckResult};
 
+use crate::coproc_cuda::CudaFingerprintBatcher;
 use crate::i18n::UiLang;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +129,14 @@ pub struct AppState {
     /// The co-processor's worker (the secondary GPU's own thread), when the
     /// plan named one. The hot path holds only the ring handle it exposes.
     pub coproc: Option<fitlixo_core::services::coprocessor::Coprocessor>,
+    /// The detected co-processor devices (`detect_devices`), reused for the
+    /// pipeline view without a second `nvidia-smi`.
+    pub coproc_devices: Vec<CoprocDevice>,
+    /// The precompile pipeline view (Step 5): the hardware caps, the toolset
+    /// status and the role plan, from the existing probes.
+    pub hardware_caps: HardwareCaps,
+    pub toolset_status: ToolsetStatus,
+    pub pipeline_plan: Option<PipelinePlan>,
 }
 
 impl AppState {
@@ -223,7 +237,9 @@ impl AppState {
         }
         let _ = std::io::Write::flush(&mut std::io::stdout());
 
-        let app = Self {
+        let hardware_caps = precompile_pipeline::caps_from_probe(&[], &rig.cuda_uma);
+        let toolset_status = precompile_pipeline::toolset_from_probe(&rig.cuda_uma);
+        let mut app = Self {
             ui_lang,
             wizard_active,
             wizard_step: 1,
@@ -258,6 +274,10 @@ impl AppState {
             rx,
             tx,
             coproc: None,
+            coproc_devices: Vec::new(),
+            hardware_caps,
+            toolset_status,
+            pipeline_plan: None,
         };
         app.refresh_local_status_async();
         app.run_rig_doctor_silent_async();
@@ -269,24 +289,28 @@ impl AppState {
     /// worker owns the device for the whole session; the hot path's submits
     /// and drains never wait (the domain's ring). Idempotent at startup.
     pub fn start_coprocessor(&mut self) {
-        use fitlixo_core::domain::coprocessor::{CoprocDevice, CoprocPlan};
+        use fitlixo_core::domain::coprocessor::CoprocPlan;
         let exec = OsCommandExecutor;
         let devices = fitlixo_core::services::runtime_config_service::detect_devices(&exec);
+        self.coproc_devices = devices.clone();
+        self.refresh_pipeline_view();
         let plan = CoprocPlan::build(&devices);
         let secondary = devices.iter().copied().find(|d| !d.is_primary);
         let Some(secondary) = secondary else {
             return;
         };
-        if plan.device_for(fitlixo_core::domain::coprocessor::CoprocKind::FoldHash).is_none() {
+        if plan
+            .device_for(fitlixo_core::domain::coprocessor::CoprocKind::WrappingFold64)
+            .is_none()
+        {
             return;
         }
-        // The real backend: the CUDA adapter (the fold on the worker's CPU,
-        // the detile/mip on the device). Absent CUDA or PTX: no co-processor
+        // The real backend: the CUDA adapter (u64 fold, detile and mip kernels).
+        // Absent CUDA or embedded PTX: no co-processor
         // — the launcher computes inline, unchanged.
-        if let Some(backend) = crate::coproc_cuda::CudaBackend::open(
-            secondary.device_id,
-            secondary.vram_mb,
-        ) {
+        if let Some(backend) =
+            crate::coproc_cuda::CudaBackend::open(secondary.device_id, secondary.vram_mb)
+        {
             if let Some(co) = fitlixo_core::services::coprocessor::Coprocessor::start(
                 Box::new(backend),
                 &plan,
@@ -300,6 +324,19 @@ impl AppState {
                 self.coproc = Some(co);
             }
         }
+    }
+
+    /// Rebuild the Step-5 pipeline view from the existing probes: the stored
+    /// device list and the CUDA UVA report. No new OS probe.
+    pub fn refresh_pipeline_view(&mut self) {
+        self.hardware_caps =
+            precompile_pipeline::caps_from_probe(&self.coproc_devices, &self.rig.cuda_uma);
+        self.toolset_status = precompile_pipeline::toolset_from_probe(&self.rig.cuda_uma);
+        self.toolset_status.missing_for_full_pipeline =
+            precompile_pipeline::check_toolset(&self.hardware_caps, &self.toolset_status);
+        self.pipeline_plan = Some(precompile_pipeline::build_pipeline_plan(
+            &self.hardware_caps.gpus,
+        ));
     }
 
     pub fn profile_robdd_hash(lock: &FitLixoLockfile) -> u64 {
@@ -597,6 +634,7 @@ impl AppState {
                         self.wizard_include_mfg = true;
                     }
                     self.rig = report;
+                    self.refresh_pipeline_view();
                     self.busy = false;
                     self.operation_started_at = None;
                     self.push_log("[+] Rig Doctor & CUDA UVA diagnostics refreshed.");
@@ -667,6 +705,16 @@ impl AppState {
                             self.push_log(format!(
                                 "[+] Shader cache ready in {} ms ({} files, {} indexed).",
                                 rep.elapsed_ms, rep.artifacts_scanned, rep.total_vault_entries,
+                            ));
+                            self.push_log(format!(
+                                "[+] Vault norma {:016x} over {} chunks ({}).",
+                                rep.norma_scalar,
+                                rep.norma_containers,
+                                if rep.norma_accelerated {
+                                    "co-processor fold"
+                                } else {
+                                    "CPU fold"
+                                },
                             ));
                         }
                         Err(e) => self.push_log(format!("[-] Shader preparation failed: {e}")),
@@ -755,15 +803,20 @@ impl AppState {
         // The artifact source from the wizard Step 3 selector decides the
         // path: the local bundled artifact or the remote CI release.
         let build_from_source = false; // NEVER: the AOT is the build system's, not the launcher's
-        let use_local_artifact = self.runtime_artifact_source
-            == crate::i18n::ArtifactSourceUi::Local;
+        let use_local_artifact =
+            self.runtime_artifact_source == crate::i18n::ArtifactSourceUi::Local;
         self.busy = true;
         self.operation_started_at = Some(Instant::now());
         self.install_cancel.store(false, Ordering::Relaxed);
         self.install_progress = Some(ProvisionProgressUpdate {
             stage_idx: 1,
             stage_total: if self.wizard_include_mfg { 5 } else { 4 },
-            stage_label: if use_local_artifact { "Local Bundled Release" } else { "Signed Patched Release" }.to_string(),
+            stage_label: if use_local_artifact {
+                "Local Bundled Release"
+            } else {
+                "Signed Patched Release"
+            }
+            .to_string(),
             detail: "Initializing runtime workspace...".to_string(),
             ratio: 0.02,
         });
@@ -828,7 +881,9 @@ impl AppState {
         match self.write_runtime_config_now() {
             Ok(path) => self.push_log(format!("[+] Runtime config written: {}", path.display())),
             Err(e) => {
-                self.push_log(format!("[-] Runtime config write failed: {e} — not preloading."));
+                self.push_log(format!(
+                    "[-] Runtime config write failed: {e} — not preloading."
+                ));
                 self.busy = false;
                 self.operation_started_at = None;
                 let _ = self.tx.send(BgEvent::TaskFinished(format!(
@@ -846,7 +901,8 @@ impl AppState {
             let mut log_fn = |line: String| {
                 contract_logs.push(line);
             };
-            let contract = provisioner::ensure_runtime_contract(&self.lockfile, use_local, &mut log_fn);
+            let contract =
+                provisioner::ensure_runtime_contract(&self.lockfile, use_local, &mut log_fn);
             for line in contract_logs {
                 self.push_log(line);
             }
@@ -861,13 +917,20 @@ impl AppState {
             }
         }
 
+        let app_coproc_ring = self.coproc.as_ref().map(|co| co.ring().clone());
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
+            // The vault scan's file hashing runs on the co-processor when one is
+            // online; the CPU path is the exact fallback.
+            let accelerator = app_coproc_ring
+                .as_ref()
+                .map(|ring| CudaFingerprintBatcher::new(ring.clone()));
             let mut res = shader_recompiler::run_fast_shader_recompilation(
                 &mut lock,
                 &mut f1,
                 phys_mb,
                 commit_mb,
+                accelerator.as_ref().map(|b| b as &dyn NormAccelerator),
                 |update| {
                     let _ = tx_prog.send(BgEvent::ShaderProgress(update));
                 },
@@ -1006,7 +1069,9 @@ impl AppState {
                 path
             }
             Err(e) => {
-                self.push_log(format!("[-] Runtime config write failed: {e} — not launching."));
+                self.push_log(format!(
+                    "[-] Runtime config write failed: {e} — not launching."
+                ));
                 return;
             }
         };
@@ -1018,7 +1083,8 @@ impl AppState {
             let mut log_fn = |line: String| {
                 contract_logs.push(line);
             };
-            let contract = provisioner::ensure_runtime_contract(&self.lockfile, use_local, &mut log_fn);
+            let contract =
+                provisioner::ensure_runtime_contract(&self.lockfile, use_local, &mut log_fn);
             for line in contract_logs {
                 self.push_log(line);
             }
@@ -1028,7 +1094,10 @@ impl AppState {
             }
         }
         let darner_home = resolve_darner_home(&self.lockfile);
-        self.push_log(format!("[*] Launching with config artifact: {}", config_path.display()));
+        self.push_log(format!(
+            "[*] Launching with config artifact: {}",
+            config_path.display()
+        ));
         let prompts_override = self.f1_settings.get("DARNER_PROMPTS").to_string();
         let skip_precompile = self.boot_certified && !dry_run;
         let runtime = self.lockfile.active_runtime;

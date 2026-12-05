@@ -9,6 +9,7 @@ description = "Hexagonal clean-room core engine for FitLixo Studio"
 [dependencies]
 aes-gcm = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
+crossbeam-queue = "0.3.14"
 directories = "6.0"
 hex = "0.4"
 qrcodegen = "1.8"

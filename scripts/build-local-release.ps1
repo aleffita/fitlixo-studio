@@ -54,9 +54,10 @@ if ($LASTEXITCODE -ne 0) { throw "source blob extract failed" }
 git -C $work init -q
 Get-ChildItem (Join-Path $root "patches") -Filter *.patch | Sort-Object Name | ForEach-Object {
     Write-Host "  applying patch: $($_.Name)" -ForegroundColor Gray
-    git -C $work apply --ignore-whitespace $_.FullName 2>$null
+    $strip = if ($_.Name.StartsWith("0013-") -or $_.Name.StartsWith("0014-")) { @("-p2") } else { @() }
+    git -C $work apply @strip --ignore-whitespace $_.FullName 2>$null
     if ($LASTEXITCODE -ne 0) {
-        git -C $work apply --3way --ignore-whitespace $_.FullName 2>$null
+        git -C $work apply @strip --3way --ignore-whitespace $_.FullName 2>$null
     }
     if ($LASTEXITCODE -ne 0) {
         Write-Host "  [!] skipped (the source already has the changes or needs a manual rebase)" -ForegroundColor DarkYellow

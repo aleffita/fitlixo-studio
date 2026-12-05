@@ -190,5 +190,7 @@ fn contract_target_res_720_1080_and_embedded_blobs() {
     assert_eq!(&darner_zip[..2], b"PK");
     let xmem_zip = decrypt_blob(XMEM_SOURCE_BLOB).expect("XMem blob decrypts");
     assert_eq!(&xmem_zip[..2], b"PK");
-    assert_eq!(EMBEDDED_PATCHES.len(), 10);
+    // The embedded stack must match patches\ 1:1 (currently 0001-0012 plus
+    // the 0013 pair and 0014; patch-gen folds 0014 into the 0013 pair).
+    assert_eq!(EMBEDDED_PATCHES.len(), 15);
 }

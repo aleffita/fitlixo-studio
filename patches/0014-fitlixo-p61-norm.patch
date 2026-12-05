@@ -1,0 +1,524 @@
+diff --git a/p61-shadow/apps/darner/src/engram.rs b/p61-shadow/apps/darner/src/engram.rs
+new file mode 100644
+--- /dev/null
++++ b/p61-shadow/apps/darner/src/engram.rs
+@@ -0,0 +1,97 @@
++//! The launcher Engram fingerprint and P61 shader norma, ported for the
++//! runtime precompile so both sides fold the same way. The fold bases come
++//! from the same fixed labels as fitlixo-core and are passed to the kernel.
++#![allow(dead_code)]
++
++pub const P61: u64 = (1u64 << 61) - 1;
++
++pub fn fp_add(a: u64, b: u64) -> u64 {
++    let mut r = a.wrapping_add(b);
++    if r >= P61 {
++        r -= P61;
++    }
++    r & P61
++}
++
++pub fn fp_mul(a: u64, b: u64) -> u64 {
++    let prod = (a as u128) * (b as u128);
++    let lo = (prod & 0x1FFF_FFFF_FFFF_FFFF) as u64;
++    let mid = ((prod >> 61) & 0x1FFF_FFFF_FFFF_FFFF) as u64;
++    let hi = (prod >> 122) as u64;
++    let mut r = fp_add(lo, mid);
++    r = fp_add(r, (hi * 8) & P61);
++    if r >= P61 {
++        r -= P61;
++    }
++    r & P61
++}
++
++pub fn fingerprint(domain: u8, payload: &[u8], meta: u64) -> (u64, u64) {
++    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (domain as u64);
++    let mut r1: u64 = 1;
++    let mut r2: u64 = 1;
++    let mut r3: u64 = 1;
++    const P1: u64 = 65521;
++    const P2: u64 = 65519;
++    const P3: u64 = 65497;
++    let len = payload.len() as u64;
++    let step = if payload.len() > 4096 {
++        (payload.len() / 256).max(1)
++    } else {
++        1
++    };
++    let mut i = 0usize;
++    while i < payload.len() {
++        let b = payload[i] as u64;
++        h1 ^= b;
++        h1 = h1.wrapping_mul(0x1000_0000_01b3);
++        r1 = (r1 * 257 + b + 1) % P1;
++        r2 = (r2 * 263 + b + 3) % P2;
++        r3 = (r3 * 269 + b + 5) % P3;
++        i += step;
++    }
++    h1 ^= meta ^ (len << 32);
++    h1 = h1.wrapping_mul(0x9e37_79b9_7f4a_7c15);
++    let h2 = (r1 << 32) ^ (r2 << 16) ^ r3 ^ meta ^ (domain as u64);
++    (h1, h2)
++}
++
++fn scalar(domain: u8, payload: &[u8]) -> u64 {
++    let (h1, h2) = fingerprint(domain, payload, payload.len() as u64);
++    (h1 ^ h2) & P61
++}
++
++pub fn fold_bases() -> (u64, u64) {
++    (
++        scalar(2, b"fitlixo.shader.fold.a.v1"),
++        scalar(2, b"fitlixo.shader.fold.b.v1"),
++    )
++}
++
++fn chunk_scalar(chunk: u64) -> u64 {
++    scalar(2, &chunk.to_le_bytes())
++}
++
++pub fn fold_p61(chunks: &[u64]) -> u64 {
++    let (base_a, base_b) = fold_bases();
++    let mut acc = 0u64;
++    for &chunk in chunks {
++        acc = fp_add(acc, fp_add(fp_mul(chunk_scalar(chunk), base_a), fp_mul(chunk, base_b)));
++    }
++    acc
++}
++
++/// The packed layout `crate::gpu_pipeline::submit_p61_fold` emits: base_a,
++/// base_b, then the chunks.
++pub fn fold_p61_packed(source: &[u8]) -> u64 {
++    let mut words = source
++        .chunks_exact(8)
++        .map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8])));
++    let base_a = words.next().unwrap_or(0);
++    let base_b = words.next().unwrap_or(0);
++    let mut acc = 0u64;
++    for chunk in words {
++        acc = fp_add(acc, fp_add(fp_mul(chunk_scalar(chunk), base_a), fp_mul(chunk, base_b)));
++    }
++    acc
++}
+diff --git a/verify10/apps/darner/src/main.rs b/p61-shadow/apps/darner/src/main.rs
+--- a/verify10/apps/darner/src/main.rs
++++ b/p61-shadow/apps/darner/src/main.rs
+@@ -5,6 +5,7 @@
+ 
+ mod census;
+ mod cuda_worker;
++mod engram;
+ mod fitlixo_ipc;
+ mod gpu_pipeline;
+ mod inspect;
+diff --git a/verify10/apps/darner/src/gpu_pipeline.rs b/p61-shadow/apps/darner/src/gpu_pipeline.rs
+--- a/verify10/apps/darner/src/gpu_pipeline.rs
++++ b/p61-shadow/apps/darner/src/gpu_pipeline.rs
+@@ -32,6 +32,8 @@ pub enum CoprocKind {
+     MipGen,
+     /// Fold one container fingerprint into the shader norma.
+     FoldHash,
++    /// The P61 Engram shader norma (the Mersenne 2^61 - 1 Pedersen fold).
++    P61Fold,
+     /// BCPack stream → unpacked BC1..BC7 block-compressed bytes.
+     BcpackDecode,
+     /// Build/refit a tetra-cage BVH top level.
+@@ -161,6 +163,9 @@ pub static COMPLETED: AtomicU64 = AtomicU64::new(0);
+ pub static FOLD_VERIFIED: AtomicU64 = AtomicU64::new(0);
+ pub static FOLD_MISMATCHED: AtomicU64 = AtomicU64::new(0);
+ pub static FOLD_CPU_FALLBACK: AtomicU64 = AtomicU64::new(0);
++pub static P61_VERIFIED: AtomicU64 = AtomicU64::new(0);
++pub static P61_MISMATCHED: AtomicU64 = AtomicU64::new(0);
++pub static P61_CPU_FALLBACK: AtomicU64 = AtomicU64::new(0);
+ 
+ /// The process's stationary pipeline: the payload ring, the outcome ring,
+ /// and the block pool (the slab that holds every source and every result —
+@@ -363,6 +368,20 @@ pub fn submit_fold_chunks(chunks: &[u64], expected: u64) -> Submit {
+     submit_background(CoprocKind::FoldHash, expected, 0, 8, bytes)
+ }
+ 
++/// Offer the completed CPU P61 Engram fold to the worker as a bit-identity
++/// check. The source carries the two fold bases and then the chunks; the
++/// expected scalar is the work key.
++pub fn submit_p61_fold(chunks: &[u64], expected: u64) -> Submit {
++    let (base_a, base_b) = crate::engram::fold_bases();
++    let mut bytes = Vec::with_capacity(16 + std::mem::size_of_val(chunks));
++    bytes.extend_from_slice(&base_a.to_le_bytes());
++    bytes.extend_from_slice(&base_b.to_le_bytes());
++    for chunk in chunks {
++        bytes.extend_from_slice(&chunk.to_le_bytes());
++    }
++    submit_background(CoprocKind::P61Fold, expected, 0, 8, &bytes)
++}
++
+ fn submit_inner(
+     kind: CoprocKind,
+     key: u64,
+diff --git a/verify10/apps/darner/src/cuda_worker.rs b/p61-shadow/apps/darner/src/cuda_worker.rs
+--- a/verify10/apps/darner/src/cuda_worker.rs
++++ b/p61-shadow/apps/darner/src/cuda_worker.rs
+@@ -43,6 +43,7 @@ const OP_DETILE_AFFINE_XOR: u32 = 1;
+ const OP_MIP_DOWNSCALE_2X: u32 = 8;
+ const OP_FOLD_U64_CHUNKS: u32 = 9;
+ const OP_BCPACK_DECODE: u32 = 10;
++const OP_P61_FOLD: u32 = 12;
+ const EIB_ENTRY: &std::ffi::CStr = c"fitlixo_eib_megakernel_v1";
+ const WORK_BYTES: usize = 16 << 20;
+ const BCPACK_WORKSPACE_BYTES: usize = 64 << 10;
+@@ -328,6 +329,7 @@ impl CoprocGpu {
+                 CoprocKind::Detile
+                     | CoprocKind::MipGen
+                     | CoprocKind::FoldHash
++                    | CoprocKind::P61Fold
+                     | CoprocKind::BcpackDecode
+             ) {
+                 return Err(-1);
+@@ -402,6 +404,9 @@ impl CoprocGpu {
+                 CoprocKind::FoldHash => {
+                     cmd.opcode = OP_FOLD_U64_CHUNKS;
+                 }
++                CoprocKind::P61Fold => {
++                    cmd.opcode = OP_P61_FOLD;
++                }
+                 CoprocKind::BcpackDecode => {
+                     cmd.opcode = OP_BCPACK_DECODE;
+                     cmd.p0 = work.param as u32;
+@@ -450,6 +455,7 @@ impl CoprocGpu {
+                 CoprocKind::Detile => cmd.p0.saturating_mul(cmd.p1),
+                 CoprocKind::MipGen => cmd.p2.saturating_mul(cmd.p3),
+                 CoprocKind::FoldHash => 1,
++                CoprocKind::P61Fold => 1,
+                 CoprocKind::BcpackDecode => 1,
+                 _ => 0,
+             };
+@@ -581,6 +587,7 @@ fn cpu_reference(work: &gpu_pipeline::CoprocWork, source: &[u8]) -> Vec<u8> {
+             }
+             acc.to_le_bytes().to_vec()
+         }
++        CoprocKind::P61Fold => crate::engram::fold_p61_packed(source).to_le_bytes().to_vec(),
+         _ => Vec::new(),
+     }
+ }
+@@ -590,7 +597,19 @@ fn cpu_reference_into<const N: usize>(
+     pool: &BlockPool<N>,
+     chain: &mut gpu_pipeline::Chain,
+ ) -> bool {
+-    if work.kind != CoprocKind::FoldHash || work.bytes != 8 {
++    if work.bytes != 8 {
++        return false;
++    }
++    if work.kind == CoprocKind::P61Fold {
++        let mut source = Vec::new();
++        for region in chain.source_regions(pool) {
++            source.extend_from_slice(region);
++        }
++        let scalar = crate::engram::fold_p61_packed(&source);
++        chain.store(pool, &scalar.to_le_bytes());
++        return true;
++    }
++    if work.kind != CoprocKind::FoldHash {
+         return false;
+     }
+     let mut acc = 0u64;
+@@ -907,7 +926,7 @@ fn worker_loop(device: u32) {
+                 .then_some(())
+                 .ok_or(-1),
+         };
+-        if result.is_err() && work.kind == CoprocKind::FoldHash {
++        if result.is_err() && matches!(work.kind, CoprocKind::FoldHash | CoprocKind::P61Fold) {
+             used_cuda = false;
+             result = cpu_reference_into(&work, pool, &mut chain)
+                 .then_some(())
+@@ -915,18 +934,23 @@ fn worker_loop(device: u32) {
+         }
+         match result {
+             Ok(()) => {
+-                if work.kind == CoprocKind::FoldHash {
++                if matches!(work.kind, CoprocKind::FoldHash | CoprocKind::P61Fold) {
+                     let mut folded = [0u8; 8];
+                     let equal = chain.copy_result_into(pool, &mut folded) == folded.len()
+                         && u64::from_le_bytes(folded) == work.key;
++                    let (verified, fallback, mismatched) = if work.kind == CoprocKind::FoldHash {
++                        (&gpu_pipeline::FOLD_VERIFIED, &gpu_pipeline::FOLD_CPU_FALLBACK, &gpu_pipeline::FOLD_MISMATCHED)
++                    } else {
++                        (&gpu_pipeline::P61_VERIFIED, &gpu_pipeline::P61_CPU_FALLBACK, &gpu_pipeline::P61_MISMATCHED)
++                    };
+                     if equal {
+                         if used_cuda {
+-                            gpu_pipeline::FOLD_VERIFIED.fetch_add(1, Ordering::Relaxed);
++                            verified.fetch_add(1, Ordering::Relaxed);
+                         } else {
+-                            gpu_pipeline::FOLD_CPU_FALLBACK.fetch_add(1, Ordering::Relaxed);
++                            fallback.fetch_add(1, Ordering::Relaxed);
+                         }
+                     } else {
+-                        gpu_pipeline::FOLD_MISMATCHED.fetch_add(1, Ordering::Relaxed);
++                        mismatched.fetch_add(1, Ordering::Relaxed);
+                     }
+                     for i in 0..chain.count as usize {
+                         let _ = pool.give(chain.nodes[i]);
+diff --git a/verify10/apps/darner/src/translate.rs b/p61-shadow/apps/darner/src/translate.rs
+--- a/verify10/apps/darner/src/translate.rs
++++ b/p61-shadow/apps/darner/src/translate.rs
+@@ -851,15 +851,12 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+     // already keys the cache, and the norma rides beside it).
+     if let Some(norma_path) = norma_path {
+         let chunks = lock(&norma_chunks);
+-        let norma_scalar = chunks.iter().fold(0u64, |acc, &c| {
+-            acc.wrapping_add(c).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+-        });
+-        // The CPU value is authoritative and is written immediately. A
+-        // background co-processor job independently folds the exact chunk
+-        // sequence; its worker compares the returned bytes against this
+-        // scalar without delaying preload.
++        // The P61 Engram norma (the launcher fold): the CPU value is
++        // authoritative and is written immediately, and a background
++        // co-processor job independently folds the exact chunk sequence.
++        let norma_scalar = crate::engram::fold_p61(chunks.as_slice());
+         let fold_submission =
+-            crate::gpu_pipeline::submit_fold_chunks(chunks.as_slice(), norma_scalar);
++            crate::gpu_pipeline::submit_p61_fold(chunks.as_slice(), norma_scalar);
+         let profile = 0u64;
+         let mut norma_bytes = Vec::new();
+         norma_bytes.extend_from_slice(&profile.to_le_bytes());
+diff --git a/verify10/apps/darner/cuda/eib_kernels.cu b/p61-shadow/apps/darner/cuda/eib_kernels.cu
+--- a/verify10/apps/darner/cuda/eib_kernels.cu
++++ b/p61-shadow/apps/darner/cuda/eib_kernels.cu
+@@ -112,6 +112,62 @@ static __device__ __forceinline__ void fold_u64_chunks(const EibCmd& c) {
+ }
+ 
+ static constexpr u32 OP_BCPACK_DECODE = 10;
++static constexpr u32 OP_P61_FOLD = 12;
++
++static constexpr u64 P61 = (1ull << 61) - 1ull;
++
++static __device__ __forceinline__ u64 p61_add(u64 a, u64 b) {
++    u64 s = a + b;
++    if (s >= P61) s -= P61;
++    return s;
++}
++static __device__ __forceinline__ u64 p61_mul(u64 a, u64 b) {
++    const u64 lo64 = a * b;
++    const u64 hi64 = __umul64hi(a, b);
++    const u64 lo = lo64 & P61;
++    const u64 mid = ((lo64 >> 61) | (hi64 << 3)) & P61;
++    const u64 hi = hi64 >> 58;
++    u64 r = p61_add(lo, mid);
++    r = p61_add(r, (hi * 8ull) & P61);
++    if (r >= P61) r -= P61;
++    return r & P61;
++}
++static __device__ __forceinline__ u64 p61_engram_scalar(u64 chunk_value) {
++    u8 bytes[8];
++    #pragma unroll
++    for (u32 i = 0; i < 8; ++i) bytes[i] = static_cast<u8>(chunk_value >> (i * 8));
++    u64 h1 = 0xcbf29ce484222325ull ^ 2ull;
++    u64 r1 = 1, r2 = 1, r3 = 1;
++    for (u32 i = 0; i < 8; ++i) {
++        const u64 b = bytes[i];
++        h1 ^= b;
++        h1 *= 0x1000000001b3ull;
++        r1 = (r1 * 257ull + b + 1ull) % 65521ull;
++        r2 = (r2 * 263ull + b + 3ull) % 65519ull;
++        r3 = (r3 * 269ull + b + 5ull) % 65497ull;
++    }
++    const u64 meta = 8ull;
++    h1 ^= meta ^ (8ull << 32);
++    h1 *= 0x9e3779b97f4a7c15ull;
++    const u64 h2 = (r1 << 32) ^ (r2 << 16) ^ r3 ^ meta ^ 2ull;
++    return (h1 ^ h2) & P61;
++}
++static __device__ __forceinline__ void fold_p61_chunks(const EibCmd& c) {
++    if (blockIdx.x != 0 || threadIdx.x != 0 || c.extra64_1 < 8) return;
++    const u64* words = reinterpret_cast<const u64*>(device_ptr(c.src_ptr));
++    const u64 base_a = words[0];
++    const u64 base_b = words[1];
++    const u64 count = c.extra64_0 / 8 - 2;
++    u64 acc = 0;
++    for (u64 i = 0; i < count; ++i) {
++        const u64 chunk = words[2 + i];
++        const u64 r = p61_engram_scalar(chunk);
++        acc = p61_add(acc, p61_add(p61_mul(r, base_a), p61_mul(chunk, base_b)));
++    }
++    u8* dst = device_ptr(c.dst_ptr);
++    #pragma unroll
++    for (u32 b = 0; b < 8; ++b) dst[b] = static_cast<u8>(acc >> (b * 8));
++}
+ static constexpr u32 BCPACK_LOW = 1u << 24;
+ static constexpr u32 BCPACK_STRIP = 256;
+ static constexpr u32 BCPACK_HISTORY = 256;
+@@ -1271,6 +1327,8 @@ extern "C" __global__ void fitlixo_eib_megakernel_v1(
+         mip_downscale_rgba8(command);
+     } else if (command.opcode == 9) {
+         fold_u64_chunks(command);
++    } else if (command.opcode == OP_P61_FOLD) {
++        fold_p61_chunks(command);
+     } else if (command.opcode == OP_BCPACK_DECODE && blockIdx.x == 0 && threadIdx.x == 0) {
+         BcpackWorkspace* workspace = reinterpret_cast<BcpackWorkspace*>(device_ptr(command.aux1_ptr));
+         workspace->status = bcp_decode_request(
+diff --git a/verify10/apps/darner/build.rs b/p61-shadow/apps/darner/build.rs
+--- a/verify10/apps/darner/build.rs
++++ b/p61-shadow/apps/darner/build.rs
+@@ -20,6 +20,8 @@
+ //! The program's icon (`darner.ico` beside this file, when there is one) goes in as a compiled
+ //! resource file written here, so no resource compiler is needed. It is the icon of the file
+ //! in Explorer and on the taskbar; a launcher that starts darner.exe shows its own.
++use std::path::{Path, PathBuf};
++
+ fn main() {
+     compile_eib_ptx();
+     match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+@@ -44,8 +46,7 @@ fn main() {
+ /// embedded by cuda_worker.rs. Builds without nvcc stay usable but cannot
+ /// activate the CUDA worker.
+ fn compile_eib_ptx() {
+-    use std::path::PathBuf;
+-    use std::process::Command;
++    use std::path::{Path, PathBuf};
+ 
+     let source = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"))
+         .join("cuda")
+@@ -54,25 +55,127 @@ fn compile_eib_ptx() {
+         .join("eib_kernels.ptx");
+     println!("cargo:rerun-if-changed={}", source.display());
+     println!("cargo:rerun-if-env-changed=PATH");
++    let _ = std::fs::write(&output, b"");
+ 
+-    match Command::new("nvcc")
+-        .args(["--ptx", "-O3", "--std=c++14", "-arch=compute_61"])
+-        .arg(&source)
+-        .arg("-o")
+-        .arg(&output)
+-        .output()
+-    {
+-        Ok(result) if result.status.success() => {}
+-        Ok(result) => panic!(
+-            "nvcc failed compiling the co-processor PTX: {}",
+-            String::from_utf8_lossy(&result.stderr)
+-        ),
+-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+-            std::fs::write(&output, b"").expect("write the no-CUDA sentinel");
+-            println!("cargo:warning=nvcc not found; the runtime will keep CUDA offload disabled");
++    for nvcc in nvcc_candidates() {
++        let mut opts: Vec<Option<&Path>> = vec![None];
++        let cc = msvc_ccbins();
++        opts.extend(cc.iter().map(|p| Some(p.as_path())));
++        for ccbin in opts {
++            if run_eib_nvcc(&nvcc, ccbin, &source, &output) {
++                println!("cargo:warning=EIB runtime module built ({nvcc:?})");
++                return;
++            }
+         }
+-        Err(error) => panic!("cannot invoke nvcc: {error}"),
+     }
++    println!("cargo:warning=nvcc could not build the EIB runtime module; CUDA offload stays disabled");
++}
++
++fn run_eib_nvcc(nvcc: &Path, ccbin: Option<&Path>, source: &Path, output: &Path) -> bool {
++    use std::process::Command;
++    for arch in ["compute_61", "compute_75"] {
++        let ok = if let Some((vcvars, ver)) = ccbin.and_then(vcvars_for) {
++            let script = std::env::temp_dir().join(format!("eib-rt-nvcc-{}.cmd", std::process::id()));
++            let body = format!(
++                "@echo off\r\ncall \"{}\" x64 -vcvars_ver={ver} >nul\r\n\"{}\" --ptx -O3 --std=c++14 -arch {arch} \"{}\" -o \"{}\"\r\n",
++                vcvars.display(),
++                nvcc.display(),
++                source.display(),
++                output.display()
++            );
++            if std::fs::write(&script, body).is_ok() {
++                let r = Command::new("cmd").args(["/d", "/s", "/c"]).arg(&script).output();
++                let _ = std::fs::remove_file(&script);
++                r.map(|o| o.status.success()).unwrap_or(false)
++            } else {
++                false
++            }
++        } else {
++            let mut c = Command::new(nvcc);
++            c.args(["--ptx", "-O3", "--std=c++14", "-arch", arch])
++                .arg(source)
++                .arg("-o")
++                .arg(output);
++            if let Some(ccbin) = ccbin {
++                c.arg("-ccbin").arg(ccbin);
++            }
++            c.output().map(|o| o.status.success()).unwrap_or(false)
++        };
++        if ok && std::fs::metadata(output).map(|m| m.len() > 0).unwrap_or(false) {
++            return true;
++        }
++    }
++    false
++}
++
++fn nvcc_candidates() -> Vec<PathBuf> {
++    let mut out = Vec::new();
++    if let Some(p) = std::env::var_os("CUDA_PATH") {
++        out.push(std::path::PathBuf::from(p).join("bin").join("nvcc.exe"));
++    }
++    for base in [
++        "D:\\CUDA",
++        "C:\\CUDA",
++        "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA",
++    ] {
++        if let Ok(entries) = std::fs::read_dir(base) {
++            let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
++            versions.sort();
++            versions.reverse();
++            for v in versions {
++                out.push(v.join("bin").join("nvcc.exe"));
++            }
++        }
++    }
++    out.push(PathBuf::from("nvcc"));
++    out
++}
++
++fn msvc_ccbins() -> Vec<PathBuf> {
++    let mut found: Vec<(u32, PathBuf)> = Vec::new();
++    let mut roots: Vec<PathBuf> = Vec::new();
++    for key in ["ProgramFiles", "ProgramFiles(x86)"] {
++        if let Some(p) = std::env::var_os(key) {
++            roots.push(PathBuf::from(p).join("Microsoft Visual Studio"));
++        }
++    }
++    roots.push(PathBuf::from("C:\\Program Files\\Microsoft Visual Studio"));
++    for root in roots {
++        let Ok(years) = std::fs::read_dir(&root) else { continue };
++        for year in years.flatten() {
++            let Ok(editions) = std::fs::read_dir(year.path()) else { continue };
++            for edition in editions.flatten() {
++                let Ok(toolsets) = std::fs::read_dir(edition.path().join("VC").join("Tools").join("MSVC")) else { continue };
++                for toolset in toolsets.flatten() {
++                    let cl = toolset.path().join("bin").join("Hostx64").join("x64");
++                    if !cl.join("cl.exe").exists() {
++                        continue;
++                    }
++                    let rank = toolset
++                        .file_name()
++                        .to_str()
++                        .and_then(|n| {
++                            let mut p = n.split('.');
++                            Some(p.next()?.parse::<u32>().ok()? * 100 + p.next()?.parse::<u32>().ok()?)
++                        })
++                        .unwrap_or(0);
++                    found.push((rank, cl));
++                }
++            }
++        }
++    }
++    found.sort();
++    found.dedup();
++    found.into_iter().map(|(_, p)| p).collect()
++}
++
++fn vcvars_for(ccbin: &Path) -> Option<(PathBuf, String)> {
++    let ver = ccbin.parent()?.parent()?.parent()?.file_name()?.to_str()?.to_string();
++    let mut p = ver.split('.');
++    let short = format!("{}.{}", p.next()?, p.next()?);
++    let vc = ccbin.parent()?.parent()?.parent()?.parent()?.parent()?.parent()?;
++    let vcvars = vc.join("Auxiliary").join("Build").join("vcvarsall.bat");
++    vcvars.exists().then_some((vcvars, short))
+ }
+ 
+ /// Writes `darner.ico` as a `.res` (an empty first entry, each picture as RT_ICON, then the

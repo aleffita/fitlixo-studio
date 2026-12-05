@@ -1469,6 +1469,7 @@ fn render_step5_deps<T: 'static>(
     let busy = state.busy;
     let d = &state.deps_status;
     let progress = state.install_progress.as_ref();
+    let yn = |b: bool| if b { "yes" } else { "no" };
     let ratio = if busy {
         progress.map(|p| p.ratio).unwrap_or(0.05)
     } else if d.core_ready_for_darner() {
@@ -1594,6 +1595,67 @@ fn render_step5_deps<T: 'static>(
                             ),
                     )
                 }),
+        )
+        .child(
+            components::card()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::text_primary())
+                                .child("Pre-processing Pipeline (Co-processor)"),
+                        )
+                        .child(components::pill(
+                            if state.toolset_status.missing_for_full_pipeline.is_empty() {
+                                "FULL HARDWARE PIPELINE"
+                            } else {
+                                "PARTIAL (CPU FALLBACK)"
+                            },
+                            if state.toolset_status.missing_for_full_pipeline.is_empty() {
+                                theme::status_ok()
+                            } else {
+                                theme::status_warn()
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(format!(
+                            "CUDA toolkit: {} | NVENC: {} | AV1 decode: {} | BCPack (CUDA): {} | GPUs: {}",
+                            yn(state.hardware_caps.cuda_toolkit),
+                            yn(state.hardware_caps.nvenc_available),
+                            yn(state.hardware_caps.av1_decode_available),
+                            yn(state.hardware_caps.bcpack_cuda),
+                            state.hardware_caps.gpus.len(),
+                        )),
+                )
+                .children(state.toolset_status.missing_for_full_pipeline.iter().map(|m| {
+                    div()
+                        .text_xs()
+                        .text_color(theme::status_warn())
+                        .child(components::compact_text(&format!("missing: {m}"), 110))
+                }))
+                .children(state.pipeline_plan.iter().map(|plan| {
+                    div()
+                        .text_xs()
+                        .text_color(theme::accent_cyan())
+                        .child(format!(
+                            "primary=#{} preprocess=#{} dedicated={} extra={}",
+                            plan.primary_device,
+                            plan.preprocess_device,
+                            plan.has_dedicated_preprocess,
+                            plan.extra_device
+                                .map(|d| d.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                        ))
+                })),
         )
         .child(
             components::card()

@@ -59,6 +59,26 @@ pub const EMBEDDED_PATCHES: &[(&str, &str)] = &[
         "0010-fitlixo-bvh-tetra-cages.patch",
         include_str!("../../../../patches/0010-fitlixo-bvh-tetra-cages.patch"),
     ),
+    (
+        "0011-fitlixo-scan-index-watchdog.patch",
+        include_str!("../../../../patches/0011-fitlixo-scan-index-watchdog.patch"),
+    ),
+    (
+        "0012-fitlixo-native-inventory.patch",
+        include_str!("../../../../patches/0012-fitlixo-native-inventory.patch"),
+    ),
+    (
+        "0013-fitlixo-stationary-apps.patch",
+        include_str!("../../../../patches/0013-fitlixo-stationary-apps.patch"),
+    ),
+    (
+        "0013-fitlixo-stationary-crates.patch",
+        include_str!("../../../../patches/0013-fitlixo-stationary-crates.patch"),
+    ),
+    (
+        "0014-fitlixo-p61-norm.patch",
+        include_str!("../../../../patches/0014-fitlixo-p61-norm.patch"),
+    ),
 ];
 
 #[derive(Deserialize)]
@@ -84,9 +104,48 @@ pub struct KeyChainManifest {
     pub format: String,
     pub issuer: String,
     pub epochs: Vec<EpochLink>,
+    /// The release lane this chain belongs to (dev | staging | prod). Top-level
+    /// on purpose: the epoch links are hash-chained, and the channel must not
+    /// be part of that chain or every rotation would re-link it. The launcher
+    /// derives the artifact's lane from this instead of a sidecar marker file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+}
+
+/// The release lanes the build system produces. `prod` is CI-only; local
+/// builds are dev/staging with the `.local` cert variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvLane {
+    Dev,
+    Staging,
+    Prod,
+}
+
+impl EnvLane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EnvLane::Dev => "dev",
+            EnvLane::Staging => "staging",
+            EnvLane::Prod => "prod",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "dev" => Some(EnvLane::Dev),
+            "staging" => Some(EnvLane::Staging),
+            "prod" => Some(EnvLane::Prod),
+            _ => None,
+        }
+    }
 }
 
 impl KeyChainManifest {
+    /// The manifest's release lane, if it carries a valid one.
+    pub fn env_lane(&self) -> Option<EnvLane> {
+        self.channel.as_deref().and_then(EnvLane::parse)
+    }
+
     pub fn embedded() -> Result<Self, String> {
         serde_json::from_str(EMBEDDED_KEYCHAIN_JSON)
             .map_err(|e| format!("Invalid embedded keychain manifest: {e}"))
@@ -630,6 +689,7 @@ mod tests {
             format: "fitlixo-keychain-v1".to_string(),
             issuer: "fitlixo-test".to_string(),
             epochs: Vec::new(),
+            channel: Some("dev".to_string()),
         };
         let sealed_v0 = seal_blob_at_epoch(payload, 0, RELEASE_MASTER_JSON, &chain).unwrap();
 
